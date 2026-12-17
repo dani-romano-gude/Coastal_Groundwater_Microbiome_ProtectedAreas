@@ -1,9 +1,14 @@
 # ===
-# Microbial communities inhabiting coastal groundwaters from distant protected areas
+# High diversity and site-specificity of microbial communities inhabiting
+# coastal groundwaters from distant protected areas
 # Romano-Gude et al.
 #
 # R script for reproducing the main microbial community analyses.
 # Input data: Supplementary Tables 1–4.
+#
+# Software:
+# R version 4.5.1 (2025-06-13)
+# RStudio version 2026.10.1+239
 # ===
 
 
@@ -34,7 +39,7 @@ set.seed(123)
 
 # Directory containing the supplementary tables
 # Replace this path with the directory where the supplementary tables are stored
-data_dir <- "/Users/danielromanogude/Desktop/1. MICROSUB_paper/Environmental Microbiome (Springer)/3rd submission/5. Suppl. Tables/Sin comprimir/"
+data_dir <- "/path/to/supplementary_tables/"
 
 # Supplementary Table 1: Environmental and microbial metadata
 env <- as.data.frame(read_excel(file.path(data_dir, "Supplementary Table 1. Metadata_table_National_Parks.xlsx"), skip = 1))
@@ -70,12 +75,20 @@ env_dup <- env_dup[rownames(asv), , drop = FALSE]
 
 # Define factor levels
 system_levels <- c("Sediment", "Spring", "Porewater", "Seawater")
+sample_type_levels <- c("Sediment", "Spring", "Porewater", "Sea_shore", "Seawater")
 site_levels <- c("Cabrera", "Cies", "Timanfaya")
 size_levels <- c("0", "0.2", "3")
 
-env_dup$Sample_Type <- factor(env_dup$Sample_Type, levels = system_levels)
+# Harmonize metadata column names with the original analysis script
+# System distinguishes the four sampled systems.
+# Sample_Type additionally distinguishes nearshore seawater samples.
+env_dup$Sample_Type_new <- factor(env_dup$Sample_Type, levels = sample_type_levels)
+env_dup$Sample_Type <- factor(env_dup$System, levels = system_levels)
 env_dup$Site <- factor(env_dup$Site, levels = site_levels)
 env_dup$Size <- factor(as.character(env_dup$Size), levels = size_levels)
+
+# Verify metadata categories
+stopifnot(!anyNA(env_dup[, c("Sample_Type", "Sample_Type_new", "Site", "Size")]))
 
 # Match taxonomy to the non-rarefied ASV table
 stopifnot(setequal(colnames(asv), rownames(tax)))
@@ -214,8 +227,14 @@ ggplot(rich_plot, aes(x = Sample_Type, y = Richness, fill = Site)) +
 # Random accumulation curves based on the non-rarefied ASV table.
 # Shaded areas represent ±1.96 SD around the mean accumulated richness.
 
+# Verify metadata alignment and sample numbers
+stopifnot(identical(rownames(asv), rownames(env_dup)),
+          !anyNA(asv), !anyNA(env_dup$Sample_Type),
+          all(as.integer(table(env_dup$Sample_Type)) == c(10, 21, 80, 47)))
+
+# Function to calculate random accumulation curves
 accumulation_curve <- function(counts, group) {
-  acc <- specaccum(counts, method = "random", permutations = 999)
+  acc <- specaccum(as.matrix(counts), method = "random", permutations = 999)
   data.frame(Samples = acc$sites, Richness = acc$richness,
              SD = acc$sd, Sample_Type = group)
 }
@@ -234,13 +253,34 @@ ggplot(acs_global, aes(Samples, Richness)) +
   theme(panel.grid = element_blank(), aspect.ratio = 2 / (1 + sqrt(2)))
 
 
+# Extract non-rarefied ASV tables by system
+# Samples are selected using their DNA sample identifiers.
+system_order <- c("Porewater", "Seawater", "Sediment", "Spring")
+
+asv_systems <- setNames(lapply(system_order, function(system) {
+  sample_ids <- rownames(env_dup %>% filter(Sample_Type == system))
+  asv[rownames(asv) %in% sample_ids, , drop = FALSE]
+}), system_order)
+
+# Verify the number of DNA samples per system
+sapply(asv_systems, nrow)
+
+stopifnot(all(sapply(asv_systems, nrow) == c(80, 47, 10, 21)),
+          all(sapply(asv_systems, function(x) !anyNA(x))))
+
+
 # Accumulation curves by system
-acs_systems <- map_dfr(c("Porewater", "Seawater", "Sediment", "Spring"), function(system) {
-  accumulation_curve(asv[env_dup$Sample_Type == system, , drop = FALSE], system)
+acs_systems <- map_dfr(system_order, function(system) {
+  accumulation_curve(asv_systems[[system]], system)
 })
 
 acs_systems$Sample_Type <- factor(acs_systems$Sample_Type, levels = system_levels)
 
+# Verify accumulation curve results
+stopifnot(nrow(acs_systems) == nrow(asv), !anyNA(acs_systems))
+
+
+# ASV accumulation curves by system
 ggplot(acs_systems, aes(Samples, Richness, color = Sample_Type, fill = Sample_Type)) +
   geom_ribbon(aes(ymin = pmax(0, Richness - 1.96 * SD),
                   ymax = Richness + 1.96 * SD), alpha = 0.2, color = NA) +
@@ -253,13 +293,28 @@ ggplot(acs_systems, aes(Samples, Richness, color = Sample_Type, fill = Sample_Ty
   theme_bw(base_size = 12) +
   theme(panel.grid = element_blank(), legend.position = "top")
 
+
 # Number of DNA samples and final accumulated richness by system
 acs_summary <- acs_systems %>%
   group_by(Sample_Type) %>%
-  summarise(Samples = max(Samples), Final_Richness = last(Richness), .groups = "drop")
+  slice_max(order_by = Samples, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(Sample_Type, Samples, Final_Richness = Richness)
 
 acs_summary
 
+# Independently verify final accumulated richness
+observed_richness <- sapply(asv_systems, function(x) sum(colSums(x) > 0))
+
+# Compare accumulated and observed richness
+acs_summary$Observed_Richness <- unname(observed_richness[as.character(acs_summary$Sample_Type)])
+acs_summary$Difference <- acs_summary$Final_Richness - acs_summary$Observed_Richness
+
+acs_summary
+
+# Verify consistency
+stopifnot(all(acs_summary$Difference == 0),
+          tail(acs_global$Richness, 1) == sum(colSums(asv) > 0))
 
 
 
@@ -272,6 +327,7 @@ acs_summary
 
 run_nmds <- function(size_fraction, porewater_only = FALSE) {
   
+  # Select metadata by size fraction and system
   metadata <- envss[envss$Size %in% c(size_fraction, "0"), , drop = FALSE]
   
   if (porewater_only) {
@@ -279,26 +335,39 @@ run_nmds <- function(size_fraction, porewater_only = FALSE) {
   }
   
   metadata <- droplevels(metadata)
-  counts <- asv[rownames(metadata), , drop = FALSE]
   
-  stopifnot(identical(rownames(counts), rownames(metadata)))
+  # Extract non-rarefied counts for the selected DNA samples
+  stopifnot(all(rownames(metadata) %in% rownames(asv)))
+  counts <- as.matrix(asv[rownames(metadata), , drop = FALSE])
   
-  counts_hell <- decostand(counts, method = "hellinger")
-  distance <- vegdist(counts_hell, method = "bray")
+  stopifnot(identical(rownames(counts), rownames(metadata)),
+            !anyNA(counts), all(rowSums(counts) > 0),
+            !anyNA(metadata[, c("Sample_Type", "Site", "Size")]))
   
+  # Hellinger transformation and Bray-Curtis dissimilarity
+  counts_hell <- vegan::decostand(counts, method = "hellinger")
+  distance <- vegan::vegdist(counts_hell, method = "bray")
+  
+  # NMDS ordination
   set.seed(123)
-  ordination <- metaMDS(distance, k = 2, iter = 1000, trace = FALSE)
+  ordination <- vegan::metaMDS(distance, k = 2, iter = 1000, trace = FALSE)
   
+  # ANOSIM by system or site
   grouping <- if (porewater_only) metadata$Site else metadata$Sample_Type
   
-  anosim_result <- anosim(distance, grouping, permutations = 10000)
+  anosim_result <- vegan::anosim(distance, grouping, permutations = 10000)
   
-  coordinates <- as.data.frame(scores(ordination, display = "sites"))
+  # Extract NMDS coordinates and match them to the metadata
+  coordinates <- as.data.frame(vegan::scores(ordination, display = "sites"))
+  
+  stopifnot(setequal(rownames(coordinates), rownames(metadata)))
+  
   plot_data <- cbind(coordinates, metadata[rownames(coordinates), , drop = FALSE])
   
   list(ordination = ordination, distance = distance, metadata = metadata,
        anosim = anosim_result, plot_data = plot_data)
 }
+
 
 # NMDS and ANOSIM across systems
 nmds_02 <- run_nmds("0.2")
@@ -309,6 +378,14 @@ nmds_pw_02 <- run_nmds("0.2", porewater_only = TRUE)
 nmds_pw_3 <- run_nmds("3", porewater_only = TRUE)
 
 
+# Verify the number of DNA samples included in each analysis
+stopifnot(nrow(nmds_02$metadata) == 86,
+          nrow(nmds_3$metadata) == 72,
+          nrow(nmds_pw_02$metadata) == 40,
+          nrow(nmds_pw_3$metadata) == 32)
+
+
+# Function to visualize NMDS ordinations
 plot_nmds <- function(result, porewater_only = FALSE) {
   
   plot_title <- paste0("Stress = ", round(result$ordination$stress, 3),
@@ -334,19 +411,21 @@ plot_nmds <- function(result, porewater_only = FALSE) {
     theme(panel.grid = element_blank(), aspect.ratio = 1)
 }
 
+
+# NMDS plots
 plot_nmds(nmds_02)
 plot_nmds(nmds_3)
 plot_nmds(nmds_pw_02, porewater_only = TRUE)
 plot_nmds(nmds_pw_3, porewater_only = TRUE)
 
 
-
+# Summarize NMDS stress and ANOSIM results
 nmds_results <- list("All systems: 0.2–3 µm" = nmds_02,
                      "All systems: 3–20 µm" = nmds_3,
                      "Porewater: 0.2–3 µm" = nmds_pw_02,
                      "Porewater: 3–20 µm" = nmds_pw_3)
 
-anosim_summary <- imap_dfr(nmds_results, function(result, analysis) {
+anosim_summary <- purrr::imap_dfr(nmds_results, function(result, analysis) {
   data.frame(Analysis = analysis, n = nrow(result$metadata),
              Stress = result$ordination$stress,
              R = unname(result$anosim$statistic), p = result$anosim$signif)
@@ -357,65 +436,89 @@ anosim_summary
 
 
 
+# 5. PERMDISP =================================================================
 
-# 5. MULTIVARIATE DISPERSION (PERMDISP) ==========================================
-
-# Assess differences in within-system dispersion using the same Bray-Curtis
-# dissimilarities as in the NMDS and ANOSIM analyses.
-# Distances are calculated relative to the group spatial median.
+# Assess differences in multivariate dispersion among systems.
+# Use the same Bray-Curtis dissimilarities as in the NMDS and ANOSIM analyses.
+# Distances are calculated relative to the spatial median of each system.
 
 run_permdisp <- function(result, size_fraction) {
   
-  metadata <- result$metadata[attr(result$distance, "Labels"), , drop = FALSE]
+  # Match metadata to the distance matrix
+  sample_ids <- attr(result$distance, "Labels")
+  stopifnot(all(sample_ids %in% rownames(result$metadata)))
   
-  dispersion <- betadisper(result$distance, group = metadata$Sample_Type,
-                           type = "median")
+  metadata <- result$metadata[sample_ids, , drop = FALSE]
   
+  stopifnot(identical(rownames(metadata), sample_ids),
+            !anyNA(metadata$Sample_Type),
+            !anyNA(result$distance))
+  
+  # Calculate multivariate dispersion
+  dispersion <- vegan::betadisper(result$distance, group = metadata$Sample_Type,
+                                  type = "median")
+  
+  # Global permutation test and pairwise Tukey comparisons
   set.seed(123)
-  global_test <- permutest(dispersion, permutations = 9999)
-  pairwise_test <- TukeyHSD(dispersion)
+  global_test <- vegan::permutest(dispersion, permutations = 9999)
+  pairwise_test <- stats::TukeyHSD(dispersion)
+  
+  # Extract distances to group spatial medians
+  stopifnot(identical(names(dispersion$distances), rownames(metadata)))
   
   dispersion_data <- data.frame(Sample_Type = metadata$Sample_Type,
-                                Distance = dispersion$distances)
+                                Distance = unname(dispersion$distances))
   
+  # Descriptive statistics by system
   descriptive <- dispersion_data %>%
-    group_by(Sample_Type) %>%
-    summarise(n = n(), Mean = mean(Distance), SD = sd(Distance),
-              Median = median(Distance), .groups = "drop") %>%
-    mutate(Size_fraction = size_fraction, .before = 1)
+    dplyr::group_by(Sample_Type) %>%
+    dplyr::summarise(n = dplyr::n(), Mean = mean(Distance), SD = sd(Distance),
+                     Median = median(Distance), .groups = "drop") %>%
+    dplyr::mutate(Size_fraction = size_fraction, .before = 1)
   
+  # Global PERMDISP results
   global <- as.data.frame(global_test$tab) %>%
-    rownames_to_column("Term") %>%
-    mutate(Size_fraction = size_fraction, .before = 1)
+    tibble::rownames_to_column("Term") %>%
+    dplyr::mutate(Size_fraction = size_fraction, .before = 1)
   
-  pairwise <- as.data.frame(pairwise_test$group) %>%
-    rownames_to_column("Comparison") %>%
-    rename(Difference = diff, CI_lower = lwr, CI_upper = upr, p_adjusted = `p adj`) %>%
-    mutate(Size_fraction = size_fraction, .before = 1)
+  # Pairwise Tukey HSD results
+  tukey_table <- as.data.frame(pairwise_test[["group"]])
+  
+  stopifnot(all(c("diff", "lwr", "upr", "p adj") %in% colnames(tukey_table)))
+  
+  pairwise <- tukey_table %>%
+    tibble::rownames_to_column("Comparison") %>%
+    dplyr::rename(Difference = diff, CI_lower = lwr, CI_upper = upr,
+                  p_adjusted = `p adj`) %>%
+    dplyr::mutate(Size_fraction = size_fraction, .before = 1)
   
   list(Descriptive = descriptive, Global = global, Pairwise = pairwise,
        Data = dispersion_data)
 }
 
+
+# PERMDISP for both size fractions
 permdisp_02 <- run_permdisp(nmds_02, "0.2–3 µm")
 permdisp_3 <- run_permdisp(nmds_3, "3–20 µm")
 
-# Combined results for both size fractions
-table_dispersion <- bind_rows(permdisp_02$Descriptive, permdisp_3$Descriptive)
-table_permdisp_global <- bind_rows(permdisp_02$Global, permdisp_3$Global)
-table_permdisp_pairwise <- bind_rows(permdisp_02$Pairwise, permdisp_3$Pairwise)
 
+# Combine results for both size fractions
+table_dispersion <- dplyr::bind_rows(permdisp_02$Descriptive, permdisp_3$Descriptive)
+table_global <- dplyr::bind_rows(permdisp_02$Global, permdisp_3$Global)
+table_pairwise <- dplyr::bind_rows(permdisp_02$Pairwise, permdisp_3$Pairwise)
+
+
+# Verify the number of samples and pairwise comparisons
+stopifnot(sum(permdisp_02$Descriptive$n) == nrow(nmds_02$metadata),
+          sum(permdisp_3$Descriptive$n) == nrow(nmds_3$metadata),
+          nrow(table_dispersion) == 8,
+          nrow(table_pairwise) == 12)
+
+
+# Display results
 table_dispersion
-table_permdisp_global
-table_permdisp_pairwise
-
-
-# Optional: export PERMDISP results
-# openxlsx::write.xlsx(list(Dispersion = table_dispersion,
-#                           Global_PERMDISP = table_permdisp_global,
-#                           Pairwise_Tukey = table_permdisp_pairwise),
-#                      file = "PERMDISP_results.xlsx")
-
+table_global
+table_pairwise
 
 
 
@@ -497,18 +600,28 @@ PERMANOVA_paired_summary
 
 
 
-# 7. EFFECT OF SAMPLING PERIOD: ANOSIM ===========================================
+# 7. EFFECT OF SAMPLING PERIOD: ANOSIM =========================================
 
 # Assess differences between sampling periods in Cabrera and Cies.
 # Timanfaya is excluded because it was sampled only once.
 # Permutations are restricted within sites.
 
+# Verify metadata and sampling period information
+stopifnot("Season" %in% colnames(envss),
+          identical(rownames(asvss), rownames(envss)),
+          !anyNA(envss[, c("Site", "Sample_Type", "Size")]))
+
+table(envss$Site, envss$Season, useNA = "always")
+
+
 run_period_anosim <- function(size_fraction, porewater_only = FALSE,
                               counts = asvss) {
   
+  # Select sites sampled during both sampling periods
   metadata <- envss[envss$Site %in% c("Cabrera", "Cies") &
-                      !is.na(envss$Rain_season), , drop = FALSE]
+                      !is.na(envss$Season), , drop = FALSE]
   
+  # Select systems and size fractions
   if (porewater_only) {
     metadata <- metadata[metadata$Sample_Type == "Porewater" &
                            metadata$Size == size_fraction, , drop = FALSE]
@@ -517,25 +630,41 @@ run_period_anosim <- function(size_fraction, porewater_only = FALSE,
   }
   
   metadata <- droplevels(metadata)
-  counts <- counts[rownames(metadata), , drop = FALSE]
+  metadata$Season <- factor(metadata$Season)
   
-  stopifnot(identical(rownames(counts), rownames(metadata)))
+  # Verify sample selection and sampling period representation
+  stopifnot(nrow(metadata) > 0,
+            !anyDuplicated(rownames(metadata)),
+            all(rownames(metadata) %in% rownames(counts)),
+            nlevels(metadata$Season) == 2,
+            nlevels(factor(metadata$Site)) == 2,
+            all(table(metadata$Site, metadata$Season) > 0))
   
-  distance <- vegdist(decostand(counts, method = "hellinger"), method = "bray")
+  # Extract ASV counts and verify alignment
+  counts <- as.matrix(counts[rownames(metadata), , drop = FALSE])
   
+  stopifnot(identical(rownames(counts), rownames(metadata)),
+            !anyNA(counts), all(rowSums(counts) > 0))
+  
+  # Hellinger transformation and Bray-Curtis dissimilarity
+  counts_hell <- vegan::decostand(counts, method = "hellinger")
+  distance <- vegan::vegdist(counts_hell, method = "bray")
+  
+  # ANOSIM with permutations restricted within sites
   set.seed(123)
-  result <- anosim(distance, metadata$Rain_season, permutations = 10000,
-                   strata = metadata$Site)
+  result <- vegan::anosim(distance, metadata$Season, permutations = 10000,
+                          strata = metadata$Site)
   
   data.frame(System = if (porewater_only) "Porewater" else "All systems",
              Size = size_fraction, n = nrow(metadata),
              R = unname(result$statistic), p = result$signif)
 }
 
+
 # All systems: rarefied ASV counts
 # Porewater only: non-rarefied counts from the same retained samples
 
-period_anosim_summary <- bind_rows(
+period_anosim_summary <- dplyr::bind_rows(
   run_period_anosim("0.2", counts = asvss),
   run_period_anosim("3", counts = asvss),
   run_period_anosim("0.2", porewater_only = TRUE, counts = asv),
@@ -543,8 +672,6 @@ period_anosim_summary <- bind_rows(
 )
 
 period_anosim_summary
-
-
 
 
 
