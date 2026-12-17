@@ -1,0 +1,1895 @@
+# ===
+# High diversity and site-specificity of microbial communities inhabiting
+# coastal groundwaters from distant protected areas
+# Romano-Gude et al.
+#
+# R script for reproducing the main microbial community analyses.
+# Input data: Supplementary Tables 1–4.
+#
+# Software:
+# R version 4.5.1 (2025-06-13)
+# RStudio version 2026.10.1+239
+# ===
+
+
+# 1. LIBRARIES AND DATA IMPORT ==================================================
+
+# Data import and manipulation
+library(data.table)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(purrr)
+
+# Data visualization
+library(ggplot2)
+library(scales)
+
+# Microbial community analyses and statistics
+library(vegan)
+library(indicspecies)
+library(permute)
+library(FEAST)
+
+# Optional packages
+# library(openxlsx)  # Required to export supplementary tables
+
+set.seed(123)
+
+# Directory containing the supplementary tables
+# Replace this path with the directory where the supplementary tables are stored
+data_dir <- "/path/to/supplementary_tables/"
+
+# Supplementary Table 1: Environmental and microbial metadata
+env <- as.data.frame(read_excel(file.path(data_dir, "Supplementary Table 1. Metadata_table_National_Parks.xlsx"), skip = 1))
+
+# Supplementary Table 2: Non-rarefied ASV count table
+asv <- as.data.frame(fread(file.path(data_dir, "Supplementary Table 2. ASV_count_table_National_Parks.csv"), skip = 1, check.names = FALSE))
+rownames(asv) <- asv[[1]]
+asv <- as.matrix(asv[, -1, drop = FALSE])
+
+# Supplementary Table 3: Taxonomic assignments
+tax <- as.data.frame(read_excel(file.path(data_dir, "Supplementary Table 3. Taxonomic_table_National_Parks.xlsx"), skip = 1, col_types = "text"))
+rownames(tax) <- tax[[1]]
+tax <- tax[, -1, drop = FALSE]
+
+# Supplementary Table 4: Rarefied ASV count table used in the manuscript
+asvss <- as.data.frame(fread(file.path(data_dir, "Supplementary Table 4. ASV_count_table_rarefied_National_Parks.csv"), skip = 1, check.names = FALSE))
+rownames(asvss) <- asvss[[1]]
+asvss <- as.matrix(asvss[, -1, drop = FALSE])
+
+
+# Match metadata to the non-rarefied ASV table
+# Sample_alias identifies individual DNA samples, including size fractions.
+stopifnot("Sample_alias" %in% colnames(env))
+
+env_dup <- env[!is.na(env$Sample_alias) & env$Sample_alias %in% rownames(asv), , drop = FALSE]
+
+stopifnot(!anyDuplicated(env_dup$Sample_alias))
+rownames(env_dup) <- env_dup$Sample_alias
+
+# Check and reorder metadata to match the ASV table
+stopifnot(setequal(rownames(asv), rownames(env_dup)))
+env_dup <- env_dup[rownames(asv), , drop = FALSE]
+
+# Define factor levels
+system_levels <- c("Sediment", "Spring", "Porewater", "Seawater")
+sample_type_levels <- c("Sediment", "Spring", "Porewater", "Sea_shore", "Seawater")
+site_levels <- c("Cabrera", "Cies", "Timanfaya")
+size_levels <- c("0", "0.2", "3")
+
+# Harmonize metadata column names with the original analysis script
+# System distinguishes the four sampled systems.
+# Sample_Type additionally distinguishes nearshore seawater samples.
+env_dup$Sample_Type_new <- factor(env_dup$Sample_Type, levels = sample_type_levels)
+env_dup$Sample_Type <- factor(env_dup$System, levels = system_levels)
+env_dup$Site <- factor(env_dup$Site, levels = site_levels)
+env_dup$Size <- factor(as.character(env_dup$Size), levels = size_levels)
+
+# Verify metadata categories
+stopifnot(!anyNA(env_dup[, c("Sample_Type", "Sample_Type_new", "Site", "Size")]))
+
+# Match taxonomy to the non-rarefied ASV table
+stopifnot(setequal(colnames(asv), rownames(tax)))
+tax <- tax[colnames(asv), , drop = FALSE]
+
+# Match metadata to the rarefied ASV table
+stopifnot(all(rownames(asvss) %in% rownames(env_dup)))
+envss <- env_dup[rownames(asvss), , drop = FALSE]
+
+# Match taxonomy to the original rarefied ASV table
+# Retain all ASVs to preserve the original rarefaction used in the manuscript.
+missing_asvs <- setdiff(colnames(asvss), rownames(tax))
+taxss <- tax[match(colnames(asvss), rownames(tax)), , drop = FALSE]
+rownames(taxss) <- colnames(asvss)
+
+# Replace missing taxonomic labels for visualization
+tax$taxonomy.curated[is.na(tax$taxonomy.curated)] <- "Unidentified"
+taxss$taxonomy.curated[is.na(taxss$taxonomy.curated)] <- "Unidentified"
+
+# Dataset overview
+dim(asv)
+dim(asvss)
+dim(tax)
+dim(taxss)
+sum(asv)
+range(rowSums(asv))
+range(rowSums(asvss))
+table(env_dup$Sample_Type, env_dup$Size)
+table(envss$Sample_Type, envss$Size)
+
+
+
+# COLOR PALETTES
+palette_sample_type <- c(
+  "Sediment" = "#8B4513",
+  "Spring" = "#66c2a5",
+  "Porewater" = "#ff7f00",
+  "Sea_shore" = "#a6cee3",
+  "Seawater" = "#4A90E2")
+
+palette_size <- c(
+  "0" = "#8F7D78",
+  "0.2" = "#9BE5CD",
+  "3" = "#E66D4E")
+
+palette_site <- c(
+  "Cies" = "#238136",
+  "Cabrera" = "#5E3C99",
+  "Timanfaya" = "#9E383F")
+
+# Display labels and category order
+sample_type_levels <- c("Sediment", "Spring", "Porewater", "Sea_shore", "Seawater")
+site_levels <- c("Cabrera", "Cies", "Timanfaya")
+
+size_labels <- c(
+  "0" = "Sediment",
+  "0.2" = "0.2–3 µm",
+  "3" = "3–20 µm")
+
+
+
+# 2. RAREFACTION AND ASV RICHNESS ===============================================
+
+# The rarefied ASV table provided in Supplementary Table 4 was used to reproduce
+# the exact dataset analyzed in the manuscript (5,180 reads per DNA sample).
+
+# Samples excluded prior to rarefaction
+excluded_rarefaction <- setdiff(rownames(asv), rownames(asvss))
+
+data.frame(DNA_sample = excluded_rarefaction,
+           Sample_Type = env_dup[excluded_rarefaction, "Sample_Type"],
+           Reads = rowSums(asv)[excluded_rarefaction])
+
+# Optional: generate a new rarefied table after excluding samples with <5,000 reads.
+# Because rarefaction is stochastic, this may differ from Supplementary Table 4.
+#
+# set.seed(123)
+# asv_new <- rrarefy(asv[rowSums(asv) >= 5000, , drop = FALSE], sample = 5180)
+# asv_new <- asv_new[, colSums(asv_new) > 0, drop = FALSE]
+
+# Verify sample alignment and sequencing depth
+stopifnot(identical(rownames(asvss), rownames(envss)),
+          all(rowSums(asvss) == 5180))
+
+# Observed ASV richness per DNA sample
+envss$Richness <- rowSums(asvss > 0)
+
+# Richness summary by site, system and size fraction
+richness_summary <- envss %>%
+  group_by(Site, Sample_Type, Size) %>%
+  summarise(n = n(), Mean = mean(Richness), SD = sd(Richness),
+            Median = median(Richness), .groups = "drop")
+
+richness_summary
+
+
+# ASV richness across systems --
+
+# Sediment samples are displayed in both size-fraction panels for comparison
+# only and are not duplicated in statistical analyses.
+
+rich_plot <- bind_rows(
+  envss %>% mutate(Size_plot = if_else(as.character(Size) == "0", "0.2", as.character(Size))),
+  envss %>% filter(Sample_Type == "Sediment") %>% mutate(Size_plot = "3")
+) %>%
+  mutate(
+    Sample_Type_new = factor(Sample_Type, levels = sample_type_levels),
+    Site = factor(Site, levels = site_levels),
+    Size_plot = factor(Size_plot, levels = c("0.2", "3"),
+                       labels = c("0.2–3 µm", "3–20 µm"))
+  )
+
+ggplot(rich_plot, aes(x = Sample_Type, y = Richness, fill = Site)) +
+  geom_boxplot(linewidth = 0.3, alpha = 0.8, outlier.shape = NA,
+               position = position_dodge(width = 0.8)) +
+  geom_point(shape = 21, size = 2, alpha = 0.5, colour = "black",
+             position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8, seed = 123)) +
+  facet_grid(rows = vars(Size_plot)) +
+  scale_fill_manual(values = palette_site, name = "Site") +
+  scale_x_discrete(drop = FALSE) +
+  scale_y_continuous(expand = expansion(mult = c(0.02, 0.03))) +
+  labs(x = NULL, y = "ASV richness") +
+  theme_bw(base_size = 14) +
+  theme(strip.background = element_blank(),
+        panel.grid = element_blank(),
+        axis.ticks = element_line(linewidth = 0.2),
+        aspect.ratio = 2 / 3,
+        axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "right")
+
+
+
+
+# 3. ASV ACCUMULATION CURVES ====================================================
+
+# Random accumulation curves based on the non-rarefied ASV table.
+# Shaded areas represent ±1.96 SD around the mean accumulated richness.
+
+# Verify metadata alignment and sample numbers
+stopifnot(identical(rownames(asv), rownames(env_dup)),
+          !anyNA(asv), !anyNA(env_dup$Sample_Type),
+          all(as.integer(table(env_dup$Sample_Type)) == c(10, 21, 80, 47)))
+
+# Function to calculate random accumulation curves
+accumulation_curve <- function(counts, group) {
+  acc <- specaccum(as.matrix(counts), method = "random", permutations = 999)
+  data.frame(Samples = acc$sites, Richness = acc$richness,
+             SD = acc$sd, Sample_Type = group)
+}
+
+set.seed(123)
+
+# Global accumulation curve
+acs_global <- accumulation_curve(asv, "Global")
+
+ggplot(acs_global, aes(Samples, Richness)) +
+  geom_ribbon(aes(ymin = pmax(0, Richness - 1.96 * SD),
+                  ymax = Richness + 1.96 * SD), fill = "grey70", alpha = 0.3) +
+  geom_line(linewidth = 1) +
+  labs(x = "Number of DNA samples", y = "Number of ASVs") +
+  theme_bw() +
+  theme(panel.grid = element_blank(), aspect.ratio = 2 / (1 + sqrt(2)))
+
+
+# Extract non-rarefied ASV tables by system
+# Samples are selected using their DNA sample identifiers.
+system_order <- c("Porewater", "Seawater", "Sediment", "Spring")
+
+asv_systems <- setNames(lapply(system_order, function(system) {
+  sample_ids <- rownames(env_dup %>% filter(Sample_Type == system))
+  asv[rownames(asv) %in% sample_ids, , drop = FALSE]
+}), system_order)
+
+# Verify the number of DNA samples per system
+sapply(asv_systems, nrow)
+
+stopifnot(all(sapply(asv_systems, nrow) == c(80, 47, 10, 21)),
+          all(sapply(asv_systems, function(x) !anyNA(x))))
+
+
+# Accumulation curves by system
+acs_systems <- map_dfr(system_order, function(system) {
+  accumulation_curve(asv_systems[[system]], system)
+})
+
+acs_systems$Sample_Type <- factor(acs_systems$Sample_Type, levels = system_levels)
+
+# Verify accumulation curve results
+stopifnot(nrow(acs_systems) == nrow(asv), !anyNA(acs_systems))
+
+
+# ASV accumulation curves by system
+ggplot(acs_systems, aes(Samples, Richness, color = Sample_Type, fill = Sample_Type)) +
+  geom_ribbon(aes(ymin = pmax(0, Richness - 1.96 * SD),
+                  ymax = Richness + 1.96 * SD), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = palette_sample_type) +
+  scale_fill_manual(values = palette_sample_type) +
+  guides(color = guide_legend(title = NULL), fill = "none") +
+  labs(x = "Number of DNA samples", y = "Number of ASVs") +
+  coord_cartesian(ylim = c(0, 100000)) +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank(), legend.position = "top")
+
+
+# Number of DNA samples and final accumulated richness by system
+acs_summary <- acs_systems %>%
+  group_by(Sample_Type) %>%
+  slice_max(order_by = Samples, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(Sample_Type, Samples, Final_Richness = Richness)
+
+acs_summary
+
+# Independently verify final accumulated richness
+observed_richness <- sapply(asv_systems, function(x) sum(colSums(x) > 0))
+
+# Compare accumulated and observed richness
+acs_summary$Observed_Richness <- unname(observed_richness[as.character(acs_summary$Sample_Type)])
+acs_summary$Difference <- acs_summary$Final_Richness - acs_summary$Observed_Richness
+
+acs_summary
+
+# Verify consistency
+stopifnot(all(acs_summary$Difference == 0),
+          tail(acs_global$Richness, 1) == sum(colSums(asv) > 0))
+
+
+
+
+
+# 4. NMDS AND ANOSIM ===========================================================
+
+# NMDS based on Hellinger-transformed, non-rarefied ASV counts.
+# Only DNA samples retained after the sequencing-depth filter are included.
+
+run_nmds <- function(size_fraction, porewater_only = FALSE) {
+  
+  # Select metadata by size fraction and system
+  metadata <- envss[envss$Size %in% c(size_fraction, "0"), , drop = FALSE]
+  
+  if (porewater_only) {
+    metadata <- metadata[metadata$Sample_Type == "Porewater", , drop = FALSE]
+  }
+  
+  metadata <- droplevels(metadata)
+  
+  # Extract non-rarefied counts for the selected DNA samples
+  stopifnot(all(rownames(metadata) %in% rownames(asv)))
+  counts <- as.matrix(asv[rownames(metadata), , drop = FALSE])
+  
+  stopifnot(identical(rownames(counts), rownames(metadata)),
+            !anyNA(counts), all(rowSums(counts) > 0),
+            !anyNA(metadata[, c("Sample_Type", "Site", "Size")]))
+  
+  # Hellinger transformation and Bray-Curtis dissimilarity
+  counts_hell <- vegan::decostand(counts, method = "hellinger")
+  distance <- vegan::vegdist(counts_hell, method = "bray")
+  
+  # NMDS ordination
+  set.seed(123)
+  ordination <- vegan::metaMDS(distance, k = 2, iter = 1000, trace = FALSE)
+  
+  # ANOSIM by system or site
+  grouping <- if (porewater_only) metadata$Site else metadata$Sample_Type
+  
+  anosim_result <- vegan::anosim(distance, grouping, permutations = 10000)
+  
+  # Extract NMDS coordinates and match them to the metadata
+  coordinates <- as.data.frame(vegan::scores(ordination, display = "sites"))
+  
+  stopifnot(setequal(rownames(coordinates), rownames(metadata)))
+  
+  plot_data <- cbind(coordinates, metadata[rownames(coordinates), , drop = FALSE])
+  
+  list(ordination = ordination, distance = distance, metadata = metadata,
+       anosim = anosim_result, plot_data = plot_data)
+}
+
+
+# NMDS and ANOSIM across systems
+nmds_02 <- run_nmds("0.2")
+nmds_3 <- run_nmds("3")
+
+# NMDS and ANOSIM restricted to porewater communities
+nmds_pw_02 <- run_nmds("0.2", porewater_only = TRUE)
+nmds_pw_3 <- run_nmds("3", porewater_only = TRUE)
+
+
+# Verify the number of DNA samples included in each analysis
+stopifnot(nrow(nmds_02$metadata) == 86,
+          nrow(nmds_3$metadata) == 72,
+          nrow(nmds_pw_02$metadata) == 40,
+          nrow(nmds_pw_3$metadata) == 32)
+
+
+# Function to visualize NMDS ordinations
+plot_nmds <- function(result, porewater_only = FALSE) {
+  
+  plot_title <- paste0("Stress = ", round(result$ordination$stress, 3),
+                       "; ANOSIM R = ", round(result$anosim$statistic, 3),
+                       "; p = ", signif(result$anosim$signif, 3))
+  
+  p <- ggplot(result$plot_data, aes(NMDS1, NMDS2))
+  
+  if (porewater_only) {
+    p <- p +
+      geom_point(aes(color = Site), size = 5, alpha = 0.8) +
+      scale_color_manual(values = palette_site)
+  } else {
+    p <- p +
+      geom_point(aes(fill = Sample_Type, shape = Site),
+                 size = 5, alpha = 0.75, color = "black", stroke = 0.4) +
+      scale_fill_manual(values = palette_sample_type, name = "System") +
+      scale_shape_manual(values = c("Cabrera" = 21, "Cies" = 22, "Timanfaya" = 24))
+  }
+  
+  p + labs(title = plot_title) +
+    theme_bw(base_size = 14) +
+    theme(panel.grid = element_blank(), aspect.ratio = 1)
+}
+
+
+# NMDS plots
+plot_nmds(nmds_02)
+plot_nmds(nmds_3)
+plot_nmds(nmds_pw_02, porewater_only = TRUE)
+plot_nmds(nmds_pw_3, porewater_only = TRUE)
+
+
+# Summarize NMDS stress and ANOSIM results
+nmds_results <- list("All systems: 0.2–3 µm" = nmds_02,
+                     "All systems: 3–20 µm" = nmds_3,
+                     "Porewater: 0.2–3 µm" = nmds_pw_02,
+                     "Porewater: 3–20 µm" = nmds_pw_3)
+
+anosim_summary <- purrr::imap_dfr(nmds_results, function(result, analysis) {
+  data.frame(Analysis = analysis, n = nrow(result$metadata),
+             Stress = result$ordination$stress,
+             R = unname(result$anosim$statistic), p = result$anosim$signif)
+})
+
+anosim_summary
+
+
+
+
+# 5. PERMDISP =================================================================
+
+# Assess differences in multivariate dispersion among systems.
+# Use the same Bray-Curtis dissimilarities as in the NMDS and ANOSIM analyses.
+# Distances are calculated relative to the spatial median of each system.
+
+run_permdisp <- function(result, size_fraction) {
+  
+  # Match metadata to the distance matrix
+  sample_ids <- attr(result$distance, "Labels")
+  stopifnot(all(sample_ids %in% rownames(result$metadata)))
+  
+  metadata <- result$metadata[sample_ids, , drop = FALSE]
+  
+  stopifnot(identical(rownames(metadata), sample_ids),
+            !anyNA(metadata$Sample_Type),
+            !anyNA(result$distance))
+  
+  # Calculate multivariate dispersion
+  dispersion <- vegan::betadisper(result$distance, group = metadata$Sample_Type,
+                                  type = "median")
+  
+  # Global permutation test and pairwise Tukey comparisons
+  set.seed(123)
+  global_test <- vegan::permutest(dispersion, permutations = 9999)
+  pairwise_test <- stats::TukeyHSD(dispersion)
+  
+  # Extract distances to group spatial medians
+  stopifnot(identical(names(dispersion$distances), rownames(metadata)))
+  
+  dispersion_data <- data.frame(Sample_Type = metadata$Sample_Type,
+                                Distance = unname(dispersion$distances))
+  
+  # Descriptive statistics by system
+  descriptive <- dispersion_data %>%
+    dplyr::group_by(Sample_Type) %>%
+    dplyr::summarise(n = dplyr::n(), Mean = mean(Distance), SD = sd(Distance),
+                     Median = median(Distance), .groups = "drop") %>%
+    dplyr::mutate(Size_fraction = size_fraction, .before = 1)
+  
+  # Global PERMDISP results
+  global <- as.data.frame(global_test$tab) %>%
+    tibble::rownames_to_column("Term") %>%
+    dplyr::mutate(Size_fraction = size_fraction, .before = 1)
+  
+  # Pairwise Tukey HSD results
+  tukey_table <- as.data.frame(pairwise_test[["group"]])
+  
+  stopifnot(all(c("diff", "lwr", "upr", "p adj") %in% colnames(tukey_table)))
+  
+  pairwise <- tukey_table %>%
+    tibble::rownames_to_column("Comparison") %>%
+    dplyr::rename(Difference = diff, CI_lower = lwr, CI_upper = upr,
+                  p_adjusted = `p adj`) %>%
+    dplyr::mutate(Size_fraction = size_fraction, .before = 1)
+  
+  list(Descriptive = descriptive, Global = global, Pairwise = pairwise,
+       Data = dispersion_data)
+}
+
+
+# PERMDISP for both size fractions
+permdisp_02 <- run_permdisp(nmds_02, "0.2–3 µm")
+permdisp_3 <- run_permdisp(nmds_3, "3–20 µm")
+
+
+# Combine results for both size fractions
+table_dispersion <- dplyr::bind_rows(permdisp_02$Descriptive, permdisp_3$Descriptive)
+table_global <- dplyr::bind_rows(permdisp_02$Global, permdisp_3$Global)
+table_pairwise <- dplyr::bind_rows(permdisp_02$Pairwise, permdisp_3$Pairwise)
+
+
+# Verify the number of samples and pairwise comparisons
+stopifnot(sum(permdisp_02$Descriptive$n) == nrow(nmds_02$metadata),
+          sum(permdisp_3$Descriptive$n) == nrow(nmds_3$metadata),
+          nrow(table_dispersion) == 8,
+          nrow(table_pairwise) == 12)
+
+
+# Display results
+table_dispersion
+table_global
+table_pairwise
+
+
+
+
+
+# 6. EFFECT OF SIZE FRACTION: PAIRED PERMANOVA ===================================
+
+# Test the effect of size fraction using complete pairs of water samples.
+# Permutations are restricted within environmental samples to account for pairing.
+
+env_perm <- envss %>%
+  filter(Sample_Type %in% c("Spring", "Porewater", "Seawater"))
+
+stopifnot(!anyNA(env_perm[, c("Sample_ID", "Site", "Sample_Type", "Size")]))
+
+# Identify environmental samples represented by both size fractions
+check_pairs <- env_perm %>%
+  group_by(Sample_ID) %>%
+  summarise(n = n(), n_Size = n_distinct(Size), n_Site = n_distinct(Site),
+            n_System = n_distinct(Sample_Type), .groups = "drop")
+
+stopifnot(all(check_pairs$n_Site == 1), all(check_pairs$n_System == 1),
+          all(check_pairs$n <= 2), all(check_pairs$n == check_pairs$n_Size))
+
+valid_pairs <- check_pairs %>%
+  filter(n == 2, n_Size == 2) %>%
+  pull(Sample_ID)
+
+# Retain complete pairs
+env_perm <- env_perm[env_perm$Sample_ID %in% valid_pairs, , drop = FALSE]
+env_perm$Sample_ID <- factor(env_perm$Sample_ID)
+env_perm <- droplevels(env_perm)
+
+asv_perm <- asvss[rownames(env_perm), , drop = FALSE]
+asv_perm <- asv_perm[, colSums(asv_perm) > 0, drop = FALSE]
+
+stopifnot(identical(rownames(asv_perm), rownames(env_perm)),
+          all(table(env_perm$Sample_ID) == 2),
+          nlevels(env_perm$Size) == 2,
+          all(rowSums(asv_perm) == 5180))
+
+table(env_perm$Sample_Type, env_perm$Size)
+
+# Paired PERMANOVA based on Bray-Curtis dissimilarities
+paired_permanova <- function(metadata) {
+  
+  metadata <- droplevels(metadata)
+  counts <- asv_perm[rownames(metadata), , drop = FALSE]
+  distance <- vegdist(counts, method = "bray")
+  
+  adonis2(distance ~ Sample_ID + Size, data = metadata,
+          permutations = 9999, by = "margin", strata = metadata$Sample_ID)
+}
+
+set.seed(123)
+
+# Global analysis
+PERMANOVA_paired <- paired_permanova(env_perm)
+
+# Separate analyses for each water system
+PERMANOVA_paired_systems <- setNames(
+  lapply(c("Porewater", "Spring", "Seawater"), function(system) {
+    paired_permanova(env_perm[env_perm$Sample_Type == system, , drop = FALSE])
+  }), c("Porewater", "Spring", "Seawater"))
+
+# Summary of the size fraction effect
+PERMANOVA_paired_summary <- imap_dfr(
+  c(list(Global = PERMANOVA_paired), PERMANOVA_paired_systems),
+  function(result, system) {
+    data.frame(System = system, result["Size", , drop = FALSE])
+  })
+
+PERMANOVA_paired_summary$Explained_variance_pct <- 100 * PERMANOVA_paired_summary$R2
+
+PERMANOVA_paired_summary
+
+
+
+
+
+
+# 7. EFFECT OF SAMPLING PERIOD: ANOSIM =========================================
+
+# Assess differences between sampling periods in Cabrera and Cies.
+# Timanfaya is excluded because it was sampled only once.
+# Permutations are restricted within sites.
+
+# Verify metadata and sampling period information
+stopifnot("Season" %in% colnames(envss),
+          identical(rownames(asvss), rownames(envss)),
+          !anyNA(envss[, c("Site", "Sample_Type", "Size")]))
+
+table(envss$Site, envss$Season, useNA = "always")
+
+
+run_period_anosim <- function(size_fraction, porewater_only = FALSE,
+                              counts = asvss) {
+  
+  # Select sites sampled during both sampling periods
+  metadata <- envss[envss$Site %in% c("Cabrera", "Cies") &
+                      !is.na(envss$Season), , drop = FALSE]
+  
+  # Select systems and size fractions
+  if (porewater_only) {
+    metadata <- metadata[metadata$Sample_Type == "Porewater" &
+                           metadata$Size == size_fraction, , drop = FALSE]
+  } else {
+    metadata <- metadata[metadata$Size %in% c(size_fraction, "0"), , drop = FALSE]
+  }
+  
+  metadata <- droplevels(metadata)
+  metadata$Season <- factor(metadata$Season)
+  
+  # Verify sample selection and sampling period representation
+  stopifnot(nrow(metadata) > 0,
+            !anyDuplicated(rownames(metadata)),
+            all(rownames(metadata) %in% rownames(counts)),
+            nlevels(metadata$Season) == 2,
+            nlevels(factor(metadata$Site)) == 2,
+            all(table(metadata$Site, metadata$Season) > 0))
+  
+  # Extract ASV counts and verify alignment
+  counts <- as.matrix(counts[rownames(metadata), , drop = FALSE])
+  
+  stopifnot(identical(rownames(counts), rownames(metadata)),
+            !anyNA(counts), all(rowSums(counts) > 0))
+  
+  # Hellinger transformation and Bray-Curtis dissimilarity
+  counts_hell <- vegan::decostand(counts, method = "hellinger")
+  distance <- vegan::vegdist(counts_hell, method = "bray")
+  
+  # ANOSIM with permutations restricted within sites
+  set.seed(123)
+  result <- vegan::anosim(distance, metadata$Season, permutations = 10000,
+                          strata = metadata$Site)
+  
+  data.frame(System = if (porewater_only) "Porewater" else "All systems",
+             Size = size_fraction, n = nrow(metadata),
+             R = unname(result$statistic), p = result$signif)
+}
+
+
+# All systems: rarefied ASV counts
+# Porewater only: non-rarefied counts from the same retained samples
+
+period_anosim_summary <- dplyr::bind_rows(
+  run_period_anosim("0.2", counts = asvss),
+  run_period_anosim("3", counts = asvss),
+  run_period_anosim("0.2", porewater_only = TRUE, counts = asv),
+  run_period_anosim("3", porewater_only = TRUE, counts = asv)
+)
+
+period_anosim_summary
+
+
+
+
+# 8. INDICATOR ASV ANALYSIS =====================================================
+
+# Indicator ASVs were identified using the group-equalized indicator value
+# statistic (IndVal.g), with 9,999 permutations and Benjamini-Hochberg FDR correction.
+# Both size fractions and sampling periods were pooled.
+
+asvi_t_f <- asv[, colSums(asv) > 0, drop = FALSE]
+env_f <- env_dup[rownames(asvi_t_f), , drop = FALSE]
+
+stopifnot(identical(rownames(asvi_t_f), rownames(env_f)))
+
+# Binary grouping: porewater versus all adjacent systems
+env_f$PW_binary <- factor(ifelse(env_f$Sample_Type == "Porewater",
+                                 "Porewater", "Non-porewater"),
+                          levels = c("Non-porewater", "Porewater"))
+
+# Binary indicator analysis
+set.seed(123)
+indval_pw_binary <- multipatt(asvi_t_f, env_f$PW_binary, func = "IndVal.g",
+                              duleg = TRUE, control = how(nperm = 9999))
+
+# Four-system indicator analysis
+set.seed(123)
+indval_res <- multipatt(asvi_t_f, env_f$Sample_Type, func = "IndVal.g",
+                        duleg = TRUE, control = how(nperm = 9999))
+
+
+
+
+
+# Extract indicator associations and adjust p-values across all tested ASVs
+extract_indicators <- function(result, grouping) {
+  
+  indicators <- as.data.frame(result$sign) %>%
+    rownames_to_column("ASV")
+  
+  group_cols <- grep("^s\\.", names(indicators), value = TRUE)
+  group_names <- levels(droplevels(factor(grouping)))
+  
+  stopifnot(length(group_cols) == length(group_names))
+  
+  indicators$Indicator_group <- apply(indicators[, group_cols, drop = FALSE], 1,
+                                      function(x) {
+                                        hit <- which(x == 1)
+                                        if (length(hit) == 1) group_names[hit] else NA_character_
+                                      })
+  
+  indicators$p.adjusted <- p.adjust(indicators$p.value, method = "BH")
+  
+  indicators
+}
+
+indval_binary_table <- extract_indicators(indval_pw_binary, env_f$PW_binary)
+indval_4groups <- extract_indicators(indval_res, env_f$Sample_Type)
+
+# Retain significant associations after FDR correction
+indval_binary_sig <- indval_binary_table %>%
+  filter(!is.na(p.adjusted), p.adjusted <= 0.05)
+
+indval_4groups_sig <- indval_4groups %>%
+  filter(!is.na(p.adjusted), p.adjusted <= 0.05)
+
+# Number of significant indicators before and after FDR correction
+summarise_indicators <- function(indicators) {
+  indicators %>%
+    group_by(Indicator_group) %>%
+    summarise(Raw_p_005 = sum(p.value <= 0.05, na.rm = TRUE),
+              FDR_005 = sum(p.adjusted <= 0.05, na.rm = TRUE), .groups = "drop")
+}
+
+summarise_indicators(indval_binary_table)
+summarise_indicators(indval_4groups)
+
+
+
+# Prepare indicator ASV tables reported as supplementary material.
+# The statistic returned by multipatt is the square root of IndVal.g.
+
+format_indicator_table <- function(indicators) {
+  indicators %>%
+    select(ASV, Indicator_group, stat, p.value, p.adjusted) %>%
+    dplyr::rename(IndVal.g_statistic = stat, Raw_p_value = p.value,
+           FDR_adjusted_p_value = p.adjusted) %>%
+    arrange(Indicator_group, FDR_adjusted_p_value, desc(IndVal.g_statistic))
+}
+
+# Porewater indicators from the binary analysis
+indval_porewater_report <- indval_binary_sig %>%
+  filter(Indicator_group == "Porewater") %>%
+  format_indicator_table()
+
+# Adjacent-system indicators from the four-system analysis
+indval_adjacent_report <- indval_4groups_sig %>%
+  filter(Indicator_group %in% c("Sediment", "Spring", "Seawater")) %>%
+  format_indicator_table()
+
+# Number of significant indicator ASVs
+nrow(indval_porewater_report)
+table(indval_adjacent_report$Indicator_group)
+
+# Optional: export indicator ASV tables
+# write.csv(indval_porewater_report, "IndVal_Porewater_indicators_FDR.csv", row.names = FALSE)
+# write.csv(indval_adjacent_report, "IndVal_AdjacentSystems_indicators_FDR.csv", row.names = FALSE)
+
+
+# Identify ASVs associated with each system
+indicator_ASVs <- list(
+  Porewater = indval_porewater_report$ASV,
+  Sediment = indval_adjacent_report$ASV[indval_adjacent_report$Indicator_group == "Sediment"],
+  Spring = indval_adjacent_report$ASV[indval_adjacent_report$Indicator_group == "Spring"],
+  Seawater = indval_adjacent_report$ASV[indval_adjacent_report$Indicator_group == "Seawater"]
+)
+
+lengths(indicator_ASVs)
+
+# Calculate indicator relative abundance in each DNA sample
+indicator_abundance <- function(asv_ids, group) {
+  
+  stopifnot(all(asv_ids %in% colnames(asvi_t_f)))
+  
+  indicator_reads <- rowSums(asvi_t_f[, asv_ids, drop = FALSE])
+  total_reads <- rowSums(asvi_t_f)
+  
+  data.frame(Sample_ID_row = rownames(asvi_t_f),
+             Indicator_group = group, TotalReads = total_reads,
+             IndicatorReads = indicator_reads,
+             Percent = 100 * indicator_reads / total_reads) %>%
+    left_join(env_f %>% rownames_to_column("Sample_ID_row") %>%
+                select(Sample_ID_row, Site, Sample_Type, Size),
+              by = "Sample_ID_row")
+}
+
+indicator_abundance_all <- imap_dfr(indicator_ASVs, indicator_abundance)
+
+# Relative abundance across systems
+indicator_summary <- indicator_abundance_all %>%
+  group_by(Indicator_group, Sample_Type) %>%
+  summarise(n = n(), Mean = mean(Percent), SD = sd(Percent),
+            Median = median(Percent), .groups = "drop")
+
+# Relative abundance by site, system and size fraction
+indicator_summary_site_size <- indicator_abundance_all %>%
+  group_by(Indicator_group, Site, Sample_Type, Size) %>%
+  summarise(n = n(), Mean = mean(Percent), SD = sd(Percent),
+            Median = median(Percent), .groups = "drop")
+
+# Relative abundance within porewater communities
+indicator_summary_pw <- indicator_abundance_all %>%
+  filter(Sample_Type == "Porewater") %>%
+  group_by(Indicator_group, Site) %>%
+  summarise(n = n(), Mean = mean(Percent), SD = sd(Percent),
+            Median = median(Percent), .groups = "drop")
+
+indicator_summary
+indicator_summary_site_size
+indicator_summary_pw
+
+
+df_pw_binary <- filter(indicator_abundance_all, Indicator_group == "Porewater")
+df_sediment <- filter(indicator_abundance_all, Indicator_group == "Sediment")
+df_spring <- filter(indicator_abundance_all, Indicator_group == "Spring")
+df_seawater <- filter(indicator_abundance_all, Indicator_group == "Seawater")
+
+
+
+# Relative abundance of indicator ASVs across sites and systems
+plot_indicator_abundance <- function(group) {
+  
+  plot_data <- indicator_abundance_all %>%
+    filter(Indicator_group == group)
+  
+  ggplot(plot_data, aes(Sample_Type, Percent, fill = Size,
+                        group = interaction(Sample_Type, Size))) +
+    geom_boxplot(outlier.shape = NA, color = "black", width = 0.65,
+                 linewidth = 0.35, alpha = 0.9,
+                 position = position_dodge(width = 0.75)) +
+    geom_point(position = position_jitterdodge(jitter.width = 0.25, dodge.width = 0.75),
+               size = 2, alpha = 0.6, color = "black", shape = 21) +
+    facet_wrap(~ Site, nrow = 1) +
+    scale_fill_manual(values = palette_size, labels = size_labels, name = "Size fraction") +
+    coord_cartesian(ylim = c(0, 100)) +
+    labs(x = "System", y = paste0("Relative abundance of ", group, " indicator ASVs (%)")) +
+    theme_bw(base_size = 14) +
+    theme(panel.grid = element_blank(), strip.background = element_blank(),
+          strip.text = element_text(face = "bold"),
+          axis.text.x = element_text(angle = 45, hjust = 1))
+}
+
+plot_indicator_abundance("Porewater")
+plot_indicator_abundance("Sediment")
+plot_indicator_abundance("Spring")
+plot_indicator_abundance("Seawater")
+
+
+
+
+# Taxonomic composition of indicator ASVs detected in porewater.
+# Relative abundances are calculated within the indicator community,
+# pooling reads across samples from each site and size fraction.
+
+indicator_taxonomy <- function(asv_ids, group) {
+  
+  metadata <- env_f %>%
+    filter(Sample_Type == "Porewater", Size %in% c("0.2", "3"))
+  
+  sample_groups <- split(rownames(metadata),
+                         interaction(metadata$Site, metadata$Size, drop = TRUE))
+  
+  map_dfr(sample_groups, function(sample_ids) {
+    
+    reads <- colSums(asvi_t_f[sample_ids, asv_ids, drop = FALSE])
+    reads <- reads[reads > 0]
+    
+    data.frame(ASV = names(reads), Reads = unname(reads),
+               taxonomy.curated = tax[names(reads), "taxonomy.curated"],
+               Site = metadata[sample_ids[1], "Site"],
+               Size = metadata[sample_ids[1], "Size"],
+               Indicator_group = group)
+  })
+}
+
+indicator_tax_all <- imap_dfr(indicator_ASVs, indicator_taxonomy)
+
+# Number of indicator ASVs detected per site and size fraction
+indicator_nASV <- indicator_tax_all %>%
+  group_by(Indicator_group, Site, Size) %>%
+  summarise(nASV_total = n_distinct(ASV), .groups = "drop")
+
+# Taxonomic composition
+indicator_tax_summary <- indicator_tax_all %>%
+  group_by(Indicator_group, Site, Size, taxonomy.curated) %>% #your taxonomic palette
+  summarise(TotalReads = sum(Reads), nASV = n_distinct(ASV), .groups = "drop") %>%
+  group_by(Indicator_group, Site, Size) %>%
+  mutate(Percent = 100 * TotalReads / sum(TotalReads)) %>%
+  ungroup()
+
+# Collapse taxonomic groups contributing less than 1.5% within each community
+indicator_tax_collapsed <- indicator_tax_summary %>%
+  mutate(taxonomy_plot = ifelse(Percent < 1.5, "Other Phyla", taxonomy.curated)) %>%
+  group_by(Indicator_group, Site, Size, taxonomy_plot) %>%
+  summarise(TotalReads = sum(TotalReads), Percent = sum(Percent),
+            nASV = sum(nASV), .groups = "drop")
+
+
+
+plot_indicator_taxonomy <- function(group) {
+  
+  plot_data <- indicator_tax_collapsed %>%
+    filter(Indicator_group == group)
+  
+  labels <- indicator_nASV %>%
+    filter(Indicator_group == group)
+  
+  tax_order <- plot_data %>%
+    group_by(taxonomy_plot) %>%
+    summarise(TotalReads = sum(TotalReads), .groups = "drop") %>%
+    arrange(desc(TotalReads)) %>%
+    pull(taxonomy_plot)
+  
+  plot_data$taxonomy_plot <- factor(plot_data$taxonomy_plot,
+                                    levels = c(setdiff(tax_order, "Other Phyla"), "Other Phyla"))
+  
+  ggplot(plot_data, aes(x = 2, y = Percent, fill = taxonomy_plot)) +
+    geom_col(width = 1, color = "black", linewidth = 0.2) +
+    coord_polar(theta = "y", direction = -1) +
+    xlim(0.5, 2.5) +
+    facet_grid(Size ~ Site, labeller = labeller(Size = size_labels)) +
+    geom_text(aes(label = ifelse(Percent > 5, paste0(round(Percent, 1), "%"), "")),
+              position = position_stack(vjust = 0.5), size = 3.2) +
+    geom_text(data = labels, aes(x = 0.5, y = 0, label = paste0("n = ", nASV_total)),
+              inherit.aes = FALSE, size = 4, fontface = "bold") +
+    scale_fill_manual(values = c(palette_taxonomy.curated, "Other Phyla" = "grey70"),
+                      name = "Taxonomy") +
+    theme_void(base_size = 11) +
+    theme(strip.text = element_text(face = "bold"), legend.position = "right") +
+    labs(title = paste("Taxonomic composition of", group, "indicator ASVs in porewater"))
+}
+
+plot_indicator_taxonomy("Porewater")
+plot_indicator_taxonomy("Sediment")
+plot_indicator_taxonomy("Spring")
+plot_indicator_taxonomy("Seawater")
+
+
+
+
+# Number of distinct indicator ASVs detected in porewater at each site
+indicator_nASV_site <- indicator_tax_all %>%
+  group_by(Indicator_group, Site) %>%
+  summarise(n_ASVs = n_distinct(ASV), .groups = "drop")
+
+# Combine relative abundance and ASV richness of indicator communities
+indicator_results_site <- indicator_summary_pw %>%
+  left_join(indicator_nASV_site, by = c("Indicator_group", "Site")) %>%
+  mutate(n_ASVs = replace_na(n_ASVs, 0L))
+
+indicator_results_site
+
+# Results specifically for porewater indicators
+pw_results_site <- indicator_results_site %>%
+  filter(Indicator_group == "Porewater")
+
+pw_results_site
+
+
+
+
+
+
+# 9. POREWATER-UNIQUE ASVs AND SITE-SPECIFICITY =================================
+
+# Porewater-unique and shared ASVs ---------------------------------------------
+
+# Verify correspondence between the ASV table and metadata
+stopifnot(identical(rownames(asv), rownames(env_dup)),
+          !anyNA(env_dup$Sample_Type))
+
+# Select porewater samples
+env_GW <- env_dup[env_dup$Sample_Type == "Porewater", , drop = FALSE]
+asv_GW <- asv[rownames(env_GW), , drop = FALSE]
+
+# Identify ASVs present in porewater and adjacent systems
+in_porewater <- colSums(asv[env_dup$Sample_Type == "Porewater", , drop = FALSE]) > 0
+in_other <- colSums(asv[env_dup$Sample_Type != "Porewater", , drop = FALSE]) > 0
+
+# Classify ASVs according to their occurrence across systems
+asv_type_pw <- data.frame(
+  ASV = colnames(asv),
+  class = dplyr::case_when(
+    in_porewater & !in_other ~ "unique_porewater",
+    in_porewater & in_other ~ "shared_porewater",
+    TRUE ~ "absent_porewater"
+  ),
+  stringsAsFactors = FALSE
+)
+
+# Retain only ASVs present in porewater
+asv_type_pw <- asv_type_pw %>% dplyr::filter(class != "absent_porewater")
+asv_GW <- asv_GW[, asv_type_pw$ASV, drop = FALSE]
+
+stopifnot(identical(rownames(asv_GW), rownames(env_GW)),
+          identical(colnames(asv_GW), asv_type_pw$ASV),
+          nrow(env_GW) == 80,
+          all(rowSums(asv_GW) > 0))
+
+# Number and percentage of ASVs in each category
+pw_asv_counts <- asv_type_pw %>%
+  dplyr::count(class, name = "n_ASVs") %>%
+  dplyr::mutate(Percent = 100 * n_ASVs / sum(n_ASVs))
+
+pw_asv_counts
+
+# Relative contribution of unique and shared ASVs to total porewater sequences
+env_GW$seq_ID <- rownames(env_GW)
+
+env_GW <- env_GW %>%
+  dplyr::mutate(
+    unique_porewater = 100 * rowSums(asv_GW[, asv_type_pw$class == "unique_porewater", drop = FALSE]) / rowSums(asv_GW),
+    shared_porewater = 100 * rowSums(asv_GW[, asv_type_pw$class == "shared_porewater", drop = FALSE]) / rowSums(asv_GW)
+  )
+
+# Verify that both categories account for all porewater sequences
+stopifnot(all(abs(env_GW$unique_porewater + env_GW$shared_porewater - 100) < 1e-8))
+
+# Mean and SD of relative contributions by site
+pw_unique_stats_site <- env_GW %>%
+  dplyr::group_by(Site) %>%
+  dplyr::summarise(n = dplyr::n(),
+                   Mean_unique = mean(unique_porewater),
+                   SD_unique = sd(unique_porewater),
+                   Mean_shared = mean(shared_porewater),
+                   SD_shared = sd(shared_porewater),
+                   .groups = "drop")
+
+pw_unique_stats_site
+
+# Mean and SD of relative contributions by site and size fraction
+pw_unique_stats <- env_GW %>%
+  dplyr::group_by(Site, Size) %>%
+  dplyr::summarise(n = dplyr::n(),
+                   Mean_unique = mean(unique_porewater),
+                   SD_unique = sd(unique_porewater),
+                   Mean_shared = mean(shared_porewater),
+                   SD_shared = sd(shared_porewater),
+                   .groups = "drop")
+
+pw_unique_stats
+
+# Overall contribution of porewater-unique ASVs
+mean(env_GW$unique_porewater)
+sd(env_GW$unique_porewater)
+range(env_GW$unique_porewater)
+
+# Prepare data for plotting
+df_pw <- env_GW %>%
+  dplyr::select(Site, Size, Sample_ID, unique_porewater, shared_porewater) %>%
+  tidyr::pivot_longer(cols = c(unique_porewater, shared_porewater),
+                      names_to = "Category", values_to = "Percent") %>%
+  dplyr::mutate(
+    Category = dplyr::recode(Category,
+                             "unique_porewater" = "Unique to Porewater",
+                             "shared_porewater" = "Shared with other types"),
+    Size = factor(Size, levels = c("3", "0.2")),
+    Site = factor(Site, levels = c("Cabrera", "Cies", "Timanfaya"))
+  ) %>%
+  dplyr::arrange(Site, Size) %>%
+  dplyr::mutate(Sample_ID = factor(Sample_ID, levels = unique(Sample_ID)),
+                Sample_ID_size = paste0(Sample_ID, "_", Size),
+                panel = paste(Site, "Size", Size, sep = " - "))
+
+# Order samples within each site and size fraction
+order_levels <- df_pw %>%
+  dplyr::distinct(Site, Size, Sample_ID, Sample_ID_size) %>%
+  dplyr::arrange(Site, Size, Sample_ID) %>%
+  dplyr::pull(Sample_ID_size)
+
+df_pw$Sample_ID_size <- factor(df_pw$Sample_ID_size, levels = unique(order_levels))
+
+# Colour palette
+palette_pw <- c("Unique to Porewater" = "#ff7f00", "Shared with other types" = "grey80")
+
+# Relative contribution of unique and shared ASVs in porewater
+ggplot(df_pw, aes(x = Sample_ID_size, y = Percent, fill = Category)) +
+  geom_col(width = 0.8, colour = "black", linewidth = 0.15, position = "stack") +
+  facet_wrap(~panel, scales = "free_x", ncol = 2) +
+  scale_fill_manual(values = palette_pw, name = NULL) +
+  labs(x = NULL, y = "% of sequences") +
+  theme_bw(base_size = 10) +
+  theme(aspect.ratio = 1,
+        panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.25),
+        strip.background = element_blank(),
+        strip.text = element_text(face = "bold", size = 10),
+        panel.grid.major.x = element_blank(),
+        panel.grid.minor = element_blank(),
+        axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 2))
+
+
+# Site-specificity of porewater-unique ASVs ------------------------------------
+
+# Select ASVs previously classified as porewater-unique
+env_pw <- env_GW
+asv_unique_pw <- asv_GW[, asv_type_pw$class == "unique_porewater", drop = FALSE]
+
+stopifnot(identical(rownames(asv_unique_pw), rownames(env_pw)),
+          nrow(env_pw) == 80,
+          !anyNA(env_pw$Site),
+          all(rowSums(asv_unique_pw) > 0),
+          all(colSums(asv_unique_pw) > 0))
+
+# Presence of each porewater-unique ASV at each site
+in_cies <- colSums(asv_unique_pw[env_pw$Site == "Cies", , drop = FALSE]) > 0
+in_cabrera <- colSums(asv_unique_pw[env_pw$Site == "Cabrera", , drop = FALSE]) > 0
+in_timanfaya <- colSums(asv_unique_pw[env_pw$Site == "Timanfaya", , drop = FALSE]) > 0
+
+# Classify ASVs according to their occurrence across sites
+asv_type_pw_site <- data.frame(
+  ASV = colnames(asv_unique_pw),
+  class = dplyr::case_when(
+    in_cies & !in_cabrera & !in_timanfaya ~ "uniCies",
+    in_cabrera & !in_cies & !in_timanfaya ~ "uniCabrera",
+    in_timanfaya & !in_cies & !in_cabrera ~ "uniTimanfaya",
+    in_cies & in_cabrera & in_timanfaya ~ "core",
+    TRUE ~ "other"
+  ),
+  stringsAsFactors = FALSE
+)
+
+# Separate ASVs according to their classification
+uniCies_pw <- asv_unique_pw[, asv_type_pw_site$class == "uniCies", drop = FALSE]
+uniCabrera_pw <- asv_unique_pw[, asv_type_pw_site$class == "uniCabrera", drop = FALSE]
+uniTimanfaya_pw <- asv_unique_pw[, asv_type_pw_site$class == "uniTimanfaya", drop = FALSE]
+core_pw <- asv_unique_pw[, asv_type_pw_site$class == "core", drop = FALSE]
+other_pw <- asv_unique_pw[, asv_type_pw_site$class == "other", drop = FALSE]
+
+# Number and percentage of porewater-unique ASVs in each category
+unique_pw_counts <- asv_type_pw_site %>%
+  dplyr::count(class, name = "n_ASVs") %>%
+  dplyr::mutate(Percent = 100 * n_ASVs / sum(n_ASVs))
+
+unique_pw_counts
+
+# Relative contribution of each category to porewater-unique sequences
+env_pw <- env_pw %>%
+  dplyr::mutate(
+    uniCies = 100 * rowSums(uniCies_pw) / rowSums(asv_unique_pw),
+    uniCabrera = 100 * rowSums(uniCabrera_pw) / rowSums(asv_unique_pw),
+    uniTimanfaya = 100 * rowSums(uniTimanfaya_pw) / rowSums(asv_unique_pw),
+    core = 100 * rowSums(core_pw) / rowSums(asv_unique_pw),
+    other = 100 * rowSums(other_pw) / rowSums(asv_unique_pw)
+  )
+
+# Verify that all porewater-unique ASVs and sequences are accounted for
+stopifnot(sum(unique_pw_counts$n_ASVs) == ncol(asv_unique_pw),
+          sum(asv_type_pw$class == "unique_porewater") == ncol(asv_unique_pw),
+          all(abs(rowSums(env_pw[, c("uniCies", "uniCabrera", "uniTimanfaya", "core", "other")]) - 100) < 1e-8))
+
+# Mean and SD of the contribution of each category by site
+site_specific_stats <- env_pw %>%
+  dplyr::group_by(Site) %>%
+  dplyr::summarise(n = dplyr::n(),
+                   dplyr::across(c(uniCies, uniCabrera, uniTimanfaya, core, other),
+                                 list(Mean = ~mean(.x, na.rm = TRUE),
+                                      SD = ~sd(.x, na.rm = TRUE))),
+                   .groups = "drop")
+
+site_specific_stats
+
+# Mean and SD of the contribution of each category by site and size fraction
+site_specific_stats_size <- env_pw %>%
+  dplyr::group_by(Site, Size) %>%
+  dplyr::summarise(n = dplyr::n(),
+                   dplyr::across(c(uniCies, uniCabrera, uniTimanfaya, core, other),
+                                 list(Mean = ~mean(.x, na.rm = TRUE),
+                                      SD = ~sd(.x, na.rm = TRUE))),
+                   .groups = "drop")
+
+site_specific_stats_size
+
+# Overall contribution of the porewater-restricted core
+mean(env_pw$core, na.rm = TRUE)
+sd(env_pw$core, na.rm = TRUE)
+range(env_pw$core, na.rm = TRUE)
+
+# Prepare data for plotting
+df_pw_site <- env_pw %>%
+  tidyr::pivot_longer(cols = c(uniCies, uniCabrera, uniTimanfaya, core, other),
+                      names_to = "Group", values_to = "Percent") %>%
+  dplyr::mutate(
+    Group = factor(Group, levels = c("uniCies", "uniCabrera", "uniTimanfaya", "core", "other")),
+    Size = factor(Size, levels = c("3", "0.2")),
+    Site = factor(Site, levels = c("Cabrera", "Cies", "Timanfaya")),
+    panel = paste(Site, "Size", Size, sep = " - "),
+    Sample_ID_size = paste0(Sample_ID, "_", Size)
+  )
+
+# Use the same sample order as in the unique/shared ASV plot
+df_pw_site$Sample_ID_size <- factor(df_pw_site$Sample_ID_size, levels = unique(order_levels))
+
+stopifnot(!anyNA(df_pw_site$Sample_ID_size))
+
+# Lighten colours for stacked bar plots
+lighten_color <- function(col, amount = 0.2) {
+  rgb_col <- grDevices::col2rgb(col) / 255
+  rgb_light <- rgb_col + (1 - rgb_col) * amount
+  grDevices::rgb(rgb_light[1], rgb_light[2], rgb_light[3])
+}
+
+# Colour palette
+palette_unishared <- c(
+  "uniCies" = lighten_color(palette_site["Cies"]),
+  "uniCabrera" = lighten_color(palette_site["Cabrera"]),
+  "uniTimanfaya" = lighten_color(palette_site["Timanfaya"]),
+  "core" = lighten_color("#1F78B4"),
+  "other" = lighten_color("grey70")
+)
+
+# Site distribution of porewater-unique sequences
+ggplot(df_pw_site, aes(x = Sample_ID_size, y = Percent, fill = Group)) +
+  geom_col(width = 0.8, colour = "black", linewidth = 0.15) +
+  facet_wrap(~panel, scales = "free_x", ncol = 2) +
+  scale_fill_manual(values = palette_unishared, name = NULL) +
+  labs(x = NULL, y = "% of porewater-unique sequences") +
+  theme_bw(base_size = 10) +
+  theme(aspect.ratio = 1,
+        panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.25),
+        strip.background = element_blank(),
+        strip.text = element_text(face = "bold", size = 10),
+        panel.grid.major.x = element_blank(),
+        panel.grid.minor = element_blank(),
+        axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 2))
+
+
+
+
+
+
+# 10. TAXONOMIC COMPOSITION OF SITE-SPECIFIC AND CORE ASVs =======================
+
+# Taxonomic assignments of site-specific and core porewater-unique ASVs
+tax_groups_pw <- list(
+  uniCies = tax[colnames(uniCies_pw), , drop = FALSE],
+  uniCabrera = tax[colnames(uniCabrera_pw), , drop = FALSE],
+  uniTimanfaya = tax[colnames(uniTimanfaya_pw), , drop = FALSE],
+  Core = tax[colnames(core_pw), , drop = FALSE]
+)
+
+# Taxonomic composition based on the number of ASVs
+tax_summary_pw <- purrr::imap_dfr(tax_groups_pw, function(tbl, group_name) {
+  tbl %>%
+    dplyr::count(taxonomy.curated) %>%
+    mutate(Group = group_name, Percent = 100 * n / sum(n))
+})
+
+# Total number of ASVs per category
+tax_counts_pw <- purrr::imap_dfr(tax_groups_pw, function(tbl, group_name) {
+  data.frame(Group = group_name, n_ASVs = nrow(tbl))
+})
+
+# Group taxonomic categories representing <1.5% of ASVs within each category
+tax_summary_pw_collapsed <- tax_summary_pw %>%
+  mutate(taxonomy_plot = ifelse(Percent < 1.5, "Other Phyla", as.character(taxonomy.curated))) %>%
+  group_by(Group, taxonomy_plot) %>%
+  summarise(Percent = sum(Percent), .groups = "drop")
+
+# Order taxonomic categories
+tax_order_pw <- tax_summary_pw_collapsed %>%
+  group_by(taxonomy_plot) %>%
+  summarise(total_percent = sum(Percent), .groups = "drop") %>%
+  arrange(desc(total_percent)) %>%
+  pull(taxonomy_plot)
+
+tax_order_pw <- c(setdiff(tax_order_pw, "Other Phyla"),
+                  intersect("Other Phyla", tax_order_pw))
+
+tax_summary_pw_collapsed$taxonomy_plot <- factor(tax_summary_pw_collapsed$taxonomy_plot,
+                                                 levels = tax_order_pw)
+
+# Taxonomic composition of site-specific and core ASVs ----
+
+ggplot(tax_summary_pw_collapsed, aes(x = 2, y = Percent, fill = taxonomy_plot)) +
+  geom_col(width = 1, colour = "black", linewidth = 0.25) +
+  coord_polar(theta = "y", direction = -1) +
+  xlim(0.5, 2.5) +
+  facet_wrap(~Group, nrow = 1) +
+  scale_fill_manual(values = palette_taxonomy.curated, na.value = "grey80", name = "Taxonomy") + #your palette
+  geom_text(aes(label = ifelse(Percent > 5, paste0(round(Percent, 1), "%"), "")),
+            position = position_stack(vjust = 0.5), size = 3, colour = "black") +
+  geom_text(data = tax_counts_pw,
+            aes(x = 0.5, y = 0, label = paste0("n = ", n_ASVs)),
+            inherit.aes = FALSE, size = 4, fontface = "bold") +
+  theme_bw(base_size = 11) +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank(),
+        axis.title = element_blank(),
+        panel.grid = element_blank(),
+        panel.border = element_blank(),
+        strip.background = element_blank(),
+        strip.text = element_text(face = "bold", size = 11),
+        legend.position = "right",
+        legend.title = element_text(size = 10),
+        legend.text = element_text(size = 9))
+
+
+
+
+
+
+
+
+# 11. SENSITIVITY ANALYSES OF POREWATER SITE-SPECIFICITY ==========================
+
+# 11.1. Pairwise comparison of the porewater-restricted core --------------------
+
+# Porewater-unique ASVs are independently redefined for each pair of sites,
+# considering all sampled systems within the corresponding pair.
+
+core_two_sites <- function(site1, site2, asv, env_dup) {
+  
+  env_pair <- env_dup[rownames(asv), , drop = FALSE]
+  
+  keep_pair <- env_pair$Site %in% c(site1, site2)
+  env_pair <- env_pair[keep_pair, , drop = FALSE]
+  asv_pair <- asv[keep_pair, , drop = FALSE]
+  
+  keep_pw <- env_pair$Sample_Type == "Porewater"
+  
+  in_pore <- colSums(asv_pair[keep_pw, , drop = FALSE]) > 0
+  in_other <- colSums(asv_pair[!keep_pw, , drop = FALSE]) > 0
+  
+  # ASVs detected exclusively in porewater within the selected pair
+  asv_pw_pair <- asv_pair[keep_pw, in_pore & !in_other, drop = FALSE]
+  env_pw_pair <- env_pair[keep_pw, , drop = FALSE]
+  
+  # Presence at each site
+  in_site1 <- colSums(asv_pw_pair[env_pw_pair$Site == site1, , drop = FALSE]) > 0
+  in_site2 <- colSums(asv_pw_pair[env_pw_pair$Site == site2, , drop = FALSE]) > 0
+  
+  site_class <- case_when(
+    in_site1 & in_site2 ~ "core",
+    in_site1 ~ paste0("unique_", site1),
+    in_site2 ~ paste0("unique_", site2)
+  )
+  
+  data.frame(Group = site_class) %>%
+    dplyr::count(Group, name = "n_ASVs") %>%
+    mutate(Percent = 100 * n_ASVs / sum(n_ASVs))
+}
+
+# Pairwise comparisons
+core_Cabrera_Cies <- core_two_sites("Cabrera", "Cies", asv, env_dup)
+core_Cies_Timanfaya <- core_two_sites("Cies", "Timanfaya", asv, env_dup)
+core_Cabrera_Timanfaya <- core_two_sites("Cabrera", "Timanfaya", asv, env_dup)
+
+core_Cabrera_Cies
+core_Cies_Timanfaya
+core_Cabrera_Timanfaya
+
+# Combine pairwise and three-site results
+core_comparison_long <- dplyr::bind_rows(
+  core_Cabrera_Cies %>% dplyr::mutate(Comparison = "Cabrera–Cíes"),
+  core_Cies_Timanfaya %>% dplyr::mutate(Comparison = "Cíes–Timanfaya"),
+  core_Cabrera_Timanfaya %>% dplyr::mutate(Comparison = "Cabrera–Timanfaya"),
+  unique_pw_counts %>% dplyr::rename(Group = class) %>% dplyr::mutate(Comparison = "Three-site core")
+) %>%
+  dplyr::mutate(Category = ifelse(Group == "core", "Core", "Non-core")) %>%
+  dplyr::group_by(Comparison, Category) %>%
+  dplyr::summarise(Percent = sum(Percent), .groups = "drop") %>%
+  dplyr::mutate(Comparison = factor(Comparison,
+                                    levels = rev(c("Cabrera–Cíes", "Cíes–Timanfaya",
+                                                   "Cabrera–Timanfaya", "Three-site core"))))
+
+core_comparison_long
+
+# Pairwise and three-site porewater-restricted core -----
+
+ggplot(core_comparison_long, aes(x = Comparison, y = Percent, fill = Category)) +
+  geom_col(width = 0.7, colour = "black", linewidth = 0.25) +
+  geom_text(data = filter(core_comparison_long, Category == "Core"),
+            aes(x = Comparison, y = 102, label = paste0(sprintf("%.2f", Percent), "% core")),
+            hjust = 0, size = 3.8, fontface = "bold", inherit.aes = FALSE) +
+  coord_flip(clip = "off") +
+  scale_y_continuous(limits = c(0, 120), breaks = seq(0, 100, 20),
+                     expand = expansion(mult = c(0, 0))) +
+  labs(x = NULL, y = "Porewater-unique ASVs (%)", fill = NULL) +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank(),
+        legend.position = "top",
+        plot.margin = margin(5.5, 35, 5.5, 5.5))
+
+
+
+# 11.2. Sensitivity of site-specificity to ASV prevalence -----------------------
+
+# Prevalence is defined as the number of porewater DNA samples in which
+# each porewater-unique ASV was detected, pooling both size fractions.
+
+prevalence_thresholds <- c(1, 2, 3, 5, 10)
+
+asv_prevalence <- colSums(asv_unique_pw > 0)
+
+results_prevalence <- purrr::map_dfr(prevalence_thresholds, function(th) {
+  
+  retained_asvs <- names(asv_prevalence)[asv_prevalence >= th]
+  
+  asv_type_pw_site %>%
+    filter(ASV %in% retained_asvs) %>%
+    dplyr::count(class, name = "n_ASVs") %>%
+    mutate(Percent = 100 * n_ASVs / sum(n_ASVs),
+           Threshold = th,
+           n_retained = length(retained_asvs))
+})
+
+# Percentage of site-specific and shared ASVs at each prevalence threshold
+site_specific_prevalence <- results_prevalence %>%
+  mutate(Type = ifelse(class %in% c("uniCies", "uniCabrera", "uniTimanfaya"),
+                       "Site-specific", "Shared")) %>%
+  group_by(Threshold, n_retained, Type) %>%
+  summarise(Percent = sum(Percent), .groups = "drop") %>%
+  mutate(Threshold = factor(Threshold, levels = prevalence_thresholds,
+                            labels = paste0("≥", prevalence_thresholds, " samples")))
+
+site_specific_prevalence
+
+# Number of ASVs retained at each prevalence threshold
+n_labels <- site_specific_prevalence %>%
+  distinct(Threshold, n_retained)
+
+# Site-specificity across prevalence thresholds --------
+
+ggplot(site_specific_prevalence, aes(x = Threshold, y = Percent, fill = Type)) +
+  geom_col(width = 0.7, colour = "black", linewidth = 0.25) +
+  geom_text(data = filter(site_specific_prevalence, Type == "Site-specific"),
+            aes(label = paste0(round(Percent, 1), "%")),
+            position = position_stack(vjust = 0.5), size = 4, fontface = "bold") +
+  geom_text(data = n_labels,
+            aes(x = Threshold, y = 103, label = paste0("n = ", format(n_retained, big.mark = ","))),
+            inherit.aes = FALSE, size = 3.5) +
+  scale_y_continuous(limits = c(0, 108), breaks = seq(0, 100, 20), expand = c(0, 0)) +
+  labs(x = "Minimum ASV prevalence", y = "Porewater-unique ASVs (%)", fill = NULL) +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank(),
+        legend.position = "top")
+
+
+
+
+
+
+
+# 12. CORE COMMUNITY ACROSS ALL POREWATER ASVs ==================================
+
+# Select all porewater samples and ASVs detected in porewater
+env_GW <- env_dup[rownames(asv), , drop = FALSE]
+env_GW <- env_GW[env_GW$Sample_Type == "Porewater", , drop = FALSE]
+
+asv_GW <- asv[rownames(env_GW), , drop = FALSE]
+asv_GW <- asv_GW[, colSums(asv_GW) > 0, drop = FALSE]
+
+stopifnot(identical(rownames(asv_GW), rownames(env_GW)))
+
+# Within-site prevalence of each porewater ASV
+get_prevalence <- function(site_name) {
+  samples_site <- env_GW$Site == site_name
+  colSums(asv_GW[samples_site, , drop = FALSE] > 0) / sum(samples_site)
+}
+
+prevalence_table <- data.frame(
+  ASV = colnames(asv_GW),
+  Cies = get_prevalence("Cies"),
+  Cabrera = get_prevalence("Cabrera"),
+  Timanfaya = get_prevalence("Timanfaya")
+)
+
+# Core ASVs detected in at least one porewater DNA sample at each site
+is_core <- with(prevalence_table, Cies > 0 & Cabrera > 0 & Timanfaya > 0)
+
+core_all_pw <- asv_GW[, is_core, drop = FALSE]
+
+# Number and percentage of core ASVs
+ncol(core_all_pw)
+100 * ncol(core_all_pw) / ncol(asv_GW)
+
+# Relative contribution of core ASVs to the whole porewater community
+env_GW$core <- 100 * rowSums(core_all_pw) / rowSums(asv_GW)
+
+# Contribution of core ASVs by site
+core_by_site <- env_GW %>%
+  group_by(Site) %>%
+  summarise(n = n(), Mean = mean(core), SD = sd(core),
+            Median = median(core), Min = min(core), Max = max(core),
+            .groups = "drop")
+
+core_by_site
+
+# Overall contribution of core ASVs
+core_global <- env_GW %>%
+  summarise(n = n(), Mean = mean(core), SD = sd(core),
+            Median = median(core), Min = min(core), Max = max(core))
+
+core_global
+
+
+# Core community at different within-site prevalence thresholds ----------------
+
+thresholds <- c("≥1 sample" = 0, "≥10%" = 0.10, "≥25%" = 0.25,
+                "≥50%" = 0.50, "≥75%" = 0.75)
+
+core_prevalence_results <- purrr::imap_dfr(thresholds, function(threshold, threshold_name) {
+  
+  if (threshold == 0) {
+    is_core <- with(prevalence_table, Cies > 0 & Cabrera > 0 & Timanfaya > 0)
+  } else {
+    is_core <- with(prevalence_table,
+                    Cies >= threshold & Cabrera >= threshold & Timanfaya >= threshold)
+  }
+  
+  data.frame(Threshold = threshold_name,
+             Core_ASVs = sum(is_core),
+             Total_ASVs = nrow(prevalence_table),
+             Core_percent = 100 * sum(is_core) / nrow(prevalence_table))
+})
+
+core_prevalence_results$Threshold <- factor(core_prevalence_results$Threshold,
+                                            levels = names(thresholds))
+
+core_prevalence_results
+
+# Core ASVs across within-site prevalence thresholds -------
+
+ggplot(core_prevalence_results, aes(x = Threshold, y = Core_ASVs)) +
+  geom_col(width = 0.65, fill = "#DBD561", colour = "black", linewidth = 0.3) +
+  geom_text(aes(label = paste0("n = ", Core_ASVs, "\n(",
+                               sprintf("%.3f", Core_percent), "%)")),
+            vjust = -0.35, size = 3.6) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(x = "Minimum within-site prevalence", y = "Number of core ASVs") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank(),
+        axis.title = element_text(size = 12),
+        axis.text = element_text(size = 11))
+
+
+
+
+
+
+
+
+# 13. RELATIVE ABUNDANCE OF SELECTED MICROBIAL PHYLA ==============================
+
+# Relative abundances calculated from the nonrarefied ASV table
+stopifnot(identical(rownames(asv), rownames(env_dup)),
+          identical(colnames(asv), rownames(tax)))
+
+phyla_order <- c("Patescibacteria", "Nanoarchaeota", "Chloroflexota", "Verrucomicrobiota")
+
+for (phylum in phyla_order) {
+  env_dup[[phylum]] <- 100 * rowSums(asv[, which(tax$Phylum == phylum), drop = FALSE]) /
+    rowSums(asv)
+}
+
+# Prepare data for plotting
+env_long <- env_dup %>%
+  pivot_longer(cols = all_of(phyla_order), names_to = "Phylum", values_to = "Abundance") %>%
+  mutate(Sample_Type = factor(Sample_Type, levels = c("Sediment", "Spring", "Porewater", "Seawater")),
+         Phylum = factor(Phylum, levels = phyla_order))
+
+
+# Relative abundance across systems -----------------------------------
+
+set.seed(123)
+
+ggplot(env_long, aes(x = Sample_Type, y = Abundance, fill = Sample_Type)) +
+  geom_boxplot(linewidth = 0.25, alpha = 0.7, width = 0.2, outlier.shape = NA) +
+  geom_jitter(shape = 21, colour = "black", size = 1.2, stroke = 0.25,
+              alpha = 0.55, width = 0.06) +
+  facet_wrap(~Phylum, scales = "free_y", ncol = 2) +
+  scale_fill_manual(values = palette_sample_type) +
+  scale_y_continuous(labels = scales::percent_format(scale = 1)) +
+  labs(x = NULL, y = "Relative abundance (%)") +
+  theme_bw(base_size = 15) +
+  theme(strip.background = element_blank(),
+        strip.text = element_text(size = 12, face = "bold"),
+        panel.grid = element_blank(),
+        axis.ticks = element_line(linewidth = 0.2),
+        aspect.ratio = 1,
+        axis.text.y = element_text(size = 12),
+        axis.text.x = element_text(size = 10, angle = 45, hjust = 1),
+        legend.position = "right")
+
+
+# Relative abundance in porewater by site and size fraction ------------
+
+env_phyla_pw <- env_long %>%
+  filter(Sample_Type == "Porewater") %>%
+  mutate(Site_Size = factor(paste(Site, Size, sep = "_"),
+                            levels = c("Cabrera_0.2", "Cabrera_3",
+                                       "Cies_0.2", "Cies_3",
+                                       "Timanfaya_0.2", "Timanfaya_3")))
+
+ggplot(env_phyla_pw, aes(x = Sample_Type, y = Abundance, fill = Site, group = Site_Size)) +
+  geom_boxplot(linewidth = 0.25, alpha = 0.7, width = 0.3, outlier.shape = NA,
+               position = position_dodge(width = 0.85)) +
+  geom_point(shape = 21, colour = "black", stroke = 0.25, size = 1.2, alpha = 0.55,
+             position = position_jitterdodge(jitter.width = 0.06, dodge.width = 0.85, seed = 123)) +
+  facet_wrap(~Phylum, scales = "free_y", ncol = 2) +
+  scale_fill_manual(values = palette_site, name = "Site") +
+  scale_y_continuous(labels = scales::percent_format(scale = 1)) +
+  labs(x = NULL, y = "Relative abundance (%)") +
+  theme_bw(base_size = 15) +
+  theme(strip.background = element_blank(),
+        strip.text = element_text(size = 12, face = "bold"),
+        panel.grid = element_blank(),
+        axis.ticks = element_line(linewidth = 0.2),
+        aspect.ratio = 1,
+        axis.text.y = element_text(size = 12),
+        axis.text.x = element_text(size = 10, angle = 45, hjust = 1),
+        legend.position = "right")
+
+
+
+
+
+
+
+
+
+# 14. MICROBIAL SOURCE TRACKING (FEAST) ==========================================
+
+# FEAST was run independently for each site using the nonrarefied ASV table.
+# Porewater samples were defined as sinks, whereas sediment, inland groundwater
+# and seawater samples from the same site were defined as potential sources.
+# Both sampling campaigns and size fractions were pooled within each site.
+
+# 14.1. Prepare input tables and run FEAST --------------------------------------
+
+prepare_FEAST <- function(site_name, asv, env_dup) {
+  
+  env_filt <- env_dup[rownames(asv), , drop = FALSE]
+  env_filt <- env_filt[env_filt$Site == site_name, , drop = FALSE]
+  
+  asv_filt <- asv[rownames(env_filt), , drop = FALSE]
+  asv_filt <- asv_filt[, colSums(asv_filt) > 0, drop = FALSE]
+  
+  env_meta <- data.frame(
+    Env = as.character(env_filt$Sample_Type),
+    SourceSink = ifelse(env_filt$Sample_Type == "Porewater", "Sink", "Source"),
+    id = NA_integer_,
+    row.names = rownames(env_filt)
+  )
+  
+  # Assign sequential IDs to sink samples
+  sel <- env_meta$SourceSink == "Sink"
+  env_meta$id[sel] <- seq_len(sum(sel))
+  
+  asv_mat <- as.matrix(asv_filt)
+  storage.mode(asv_mat) <- "numeric"
+  
+  stopifnot(identical(rownames(asv_mat), rownames(env_meta)))
+  
+  list(C = asv_mat, metadata = env_meta)
+}
+
+FEAST_inputs <- lapply(c("Cabrera", "Cies", "Timanfaya"),
+                       prepare_FEAST, asv = asv, env_dup = env_dup)
+
+names(FEAST_inputs) <- c("Cabrera", "Cies", "Timanfaya")
+
+# Number of sources and sinks at each site
+lapply(FEAST_inputs, function(x) table(x$metadata$SourceSink))
+
+ dir.create("FEAST_results", showWarnings = FALSE)
+
+ for (site_name in names(FEAST_inputs)) {
+   set.seed(123)
+   FEAST(C = FEAST_inputs[[site_name]]$C,
+         metadata = FEAST_inputs[[site_name]]$metadata,
+         different_sources_flag = 0,
+         dir_path = "FEAST_results/",
+         outfile = paste0("PPNN_FEAST_", toupper(site_name), "_PorewaterSink_output"))
+ }
+
+
+# 14.2. Import your FEAST outputs -------------------------------------------
+
+#FEAST_Cabrera <- read.table(
+#  "FEAST_results/PPNN_FEAST_CABRERA_PorewaterSink_output_source_contributions_matrix.txt",
+#  header = TRUE, sep = "\t", stringsAsFactors = FALSE, check.names = FALSE)
+
+#FEAST_Cies <- read.table(
+#  "FEAST_results/PPNN_FEAST_CIES_PorewaterSink_output_source_contributions_matrix.txt",
+#  header = TRUE, sep = "\t", stringsAsFactors = FALSE, check.names = FALSE)
+
+#FEAST_Timanfaya <- read.table(
+#  "FEAST_results/PPNN_FEAST_TIMANFAYA_PorewaterSink_output_source_contributions_matrix.txt",
+#  header = TRUE, sep = "\t", stringsAsFactors = FALSE, check.names = FALSE)
+
+# Aggregate individual source contributions by source environment
+process_FEAST <- function(x, site_name) {
+  
+  as.data.frame(x, check.names = FALSE) %>%
+    tibble::rownames_to_column("Sink") %>%
+    pivot_longer(cols = -Sink, names_to = "SampleEnv", values_to = "Prop") %>%
+    mutate(Env = sub("^.*_([^_]+)$", "\\1", SampleEnv),
+           Env = ifelse(Env == "Soil", "Sediment", Env)) %>%
+    group_by(Sink, Env) %>%
+    summarise(Prop = sum(Prop), .groups = "drop") %>%
+    mutate(SinkID = sub("^(.*)_([^_]+)$", "\\1", Sink),
+           Site = site_name)
+}
+
+FEAST_all <- bind_rows(
+  process_FEAST(FEAST_Cabrera, "Cabrera"),
+  process_FEAST(FEAST_Cies, "Cies"),
+  process_FEAST(FEAST_Timanfaya, "Timanfaya")
+)
+
+# One row per porewater DNA sample
+FEAST_wide_all <- FEAST_all %>%
+  select(SinkID, Site, Env, Prop) %>%
+  pivot_wider(names_from = Env, values_from = Prop, values_fill = 0)
+
+# Add source categories if absent
+for (x in c("Seawater", "Sediment", "Spring", "Unknown")) {
+  if (!x %in% names(FEAST_wide_all)) FEAST_wide_all[[x]] <- 0
+}
+
+# Total contribution attributed to sampled sources
+FEAST_wide_all <- FEAST_wide_all %>%
+  mutate(Allochthonous = Seawater + Sediment + Spring,
+         Total_FEAST = Allochthonous + Unknown)
+
+# Verify that source contributions sum to approximately one
+stopifnot(all(abs(FEAST_wide_all$Total_FEAST - 1) < 0.001),
+          !anyDuplicated(FEAST_wide_all$SinkID))
+
+table(FEAST_wide_all$Site)
+
+
+# 14.3. Summary of FEAST source contributions ----------------------------------
+
+# Mean and SD across all porewater DNA samples
+overall_sources <- FEAST_wide_all %>%
+  summarise(n = n(),
+            across(c(Seawater, Sediment, Spring, Unknown, Allochthonous),
+                   list(Mean = ~100 * mean(.x), SD = ~100 * sd(.x))))
+
+overall_sources
+
+# Mean and SD of source contributions by site
+site_sources <- FEAST_wide_all %>%
+  group_by(Site) %>%
+  summarise(n = n(),
+            across(c(Seawater, Sediment, Spring, Unknown, Allochthonous),
+                   list(Mean = ~100 * mean(.x), SD = ~100 * sd(.x))),
+            .groups = "drop")
+
+site_sources
+
+
+# 14.4. Estimated source contributions to porewater communities --------
+
+FEAST_plot <- FEAST_all %>%
+  left_join(env_dup %>%
+              tibble::rownames_to_column("SinkID") %>%
+              select(SinkID, Size, Sample_ID_Size),
+            by = "SinkID") %>%
+  mutate(panel = paste(Site, "Size", Size, sep = " - "),
+         Env = factor(Env, levels = c("Unknown", "Sediment", "Spring", "Seawater")))
+
+stopifnot(!anyNA(FEAST_plot$Size), !anyNA(FEAST_plot$Env))
+
+palette_FEAST <- c(
+  "Sediment" = scales::alpha("#8B4513", 0.8),
+  "Spring" = scales::alpha("#66c2a5", 0.8),
+  "Seawater" = scales::alpha("#4A90E2", 0.8),
+  "Unknown" = scales::alpha("grey90", 0.8)
+)
+
+ggplot(FEAST_plot, aes(x = Sample_ID_Size, y = Prop, fill = Env)) +
+  geom_col(width = 0.8, colour = "black", linewidth = 0.15) +
+  facet_wrap(~panel, scales = "free_x", ncol = 2) +
+  scale_fill_manual(values = palette_FEAST, name = NULL) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1), expand = c(0, 0)) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = NULL, y = "Estimated source contribution (%)") +
+  theme_bw(base_size = 10) +
+  theme(aspect.ratio = 1,
+        panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.25),
+        strip.background = element_blank(),
+        strip.text = element_text(face = "bold", size = 10),
+        panel.grid = element_blank(),
+        axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 2),
+        legend.position = "bottom")
+
+
+
+
+
+
+# 15. MULTIVARIATE DISPERSION (PERMDISP) =========================================
+
+# Differences in multivariate dispersion among systems were assessed separately
+# for each size fraction using Bray-Curtis dissimilarities calculated from
+# the rarefied ASV table. Sediment samples were included in both comparisons.
+
+run_PERMDISP <- function(size_fraction, fraction_label, asvss, envss) {
+  
+  keep <- as.character(envss$Size) %in% c("0", size_fraction)
+  
+  env_disp <- envss[keep, , drop = FALSE]
+  asv_disp <- asvss[rownames(env_disp), , drop = FALSE]
+  
+  stopifnot(identical(rownames(asv_disp), rownames(env_disp)))
+  
+  # Bray-Curtis dissimilarities
+  dist_disp <- vegan::vegdist(asv_disp, method = "bray")
+  
+  # Multivariate dispersion around group spatial medians
+  disp_sampletype <- vegan::betadisper(dist_disp,
+                                       group = factor(env_disp$Sample_Type),
+                                       type = "median")
+  
+  # Global permutation test
+  set.seed(123)
+  disp_test <- vegan::permutest(disp_sampletype, permutations = 9999)
+  
+  # Pairwise Tukey comparisons
+  disp_tukey <- TukeyHSD(disp_sampletype)
+  
+  # Descriptive statistics
+  dispersion_summary <- data.frame(
+    Sample_Type = env_disp$Sample_Type,
+    Distance = disp_sampletype$distances
+  ) %>%
+    group_by(Sample_Type) %>%
+    summarise(n = n(), Mean = mean(Distance), SD = sd(Distance),
+              .groups = "drop") %>%
+    mutate(Size_fraction = fraction_label, .before = 1)
+  
+  # Global PERMDISP results
+  global_results <- as.data.frame(disp_test$tab) %>%
+    tibble::rownames_to_column("Term") %>%
+    mutate(Size_fraction = fraction_label, .before = 1)
+  
+  # Pairwise comparisons
+  pairwise_results <- as.data.frame(disp_tukey$group) %>%
+    tibble::rownames_to_column("Comparison") %>%
+    rename(Difference = diff, CI_lower = lwr, CI_upper = upr, p_adjusted = `p adj`) %>%
+    mutate(Size_fraction = fraction_label, .before = 1)
+  
+  list(Dispersion = dispersion_summary,
+       Global_PERMDISP = global_results,
+       Pairwise_Tukey = pairwise_results)
+}
+
+# PERMDISP for both size fractions
+PERMDISP_small <- run_PERMDISP("0.2", "0.2–3 µm", asvss, envss)
+PERMDISP_large <- run_PERMDISP("3", "3–20 µm", asvss, envss)
+
+# Combine results from both size fractions
+table_dispersion <- bind_rows(PERMDISP_small$Dispersion, PERMDISP_large$Dispersion)
+
+table_global <- bind_rows(PERMDISP_small$Global_PERMDISP, PERMDISP_large$Global_PERMDISP)
+
+table_pairwise <- bind_rows(PERMDISP_small$Pairwise_Tukey, PERMDISP_large$Pairwise_Tukey)
+
+table_dispersion
+table_global
+table_pairwise
+
+# Optional: export supplementary table
+# openxlsx::write.xlsx(
+#   list(Dispersion = table_dispersion,
+#        Global_PERMDISP = table_global,
+#        Pairwise_Tukey = table_pairwise),
+#   file = "Supplementary_Table_PERMDISP.xlsx", overwrite = FALSE)
